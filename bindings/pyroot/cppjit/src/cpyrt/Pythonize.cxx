@@ -13,6 +13,7 @@ using namespace cppjit;
 #include "PyCallable.h"
 #include "PyStrings.h"
 #include "Pythonize.h"
+#include "InterpGuard.h"
 #include "TypeManip.h"
 #include "Utility.h"
 #include "cppjit_interop.h"
@@ -1755,6 +1756,7 @@ static inline bool run_pythonizors(PyObject* pyclass, PyObject* pyname,
 }
 
 bool cpyrt::Pythonize(PyObject* pyclass, interop::TCppScope_t scope) {
+  cpyrt::InterpGuard guard;
   const std::string& name = interop::GetScopedFinalName(scope);
 
   // Add pre-defined pythonizations (for STL and ROOT) to classes based on their

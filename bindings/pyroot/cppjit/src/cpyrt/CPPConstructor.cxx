@@ -3,6 +3,7 @@
 
 using namespace cppjit;
 #include "CPPConstructor.h"
+#include "InterpGuard.h"
 #include "CPPInstance.h"
 #include "Executors.h"
 #include "MemoryRegulator.h"
@@ -59,6 +60,8 @@ PyObject* cpyrt::CPPConstructor::Reflex(interop::Reflex::RequestId_t request,
 PyObject* cpyrt::CPPConstructor::Call(CPPInstance*& self, cpyrt_PyArgs_t args,
                                       size_t nargsf, PyObject* kwds,
                                       CallContext* ctxt) {
+  // Serialize all Python->C++ constructions (see CPPMethod::Call).
+  cpyrt::InterpGuard guard;
   // setup as necessary
   if (fArgsRequired == -1 && !this->Initialize(ctxt))
     return nullptr; // important: 0, not Py_None
@@ -155,7 +158,11 @@ PyObject* cpyrt::CPPConstructor::Call(CPPInstance*& self, cpyrt_PyArgs_t args,
     if (!this->ConvertAndSetArgs(cargs.fArgs, cargs.fNArgsf, ctxt))
       return nullptr;
 
-    address = (intptr_t)this->Execute(nullptr, 0, ctxt);
+    {
+      // do not hold the interpreter lock while the constructor runs (user code)
+      cpyrt::InterpSuspender suspend;
+      address = (intptr_t)this->Execute(nullptr, 0, ctxt);
+    }
   }
 
   // return object if successful, lament if not

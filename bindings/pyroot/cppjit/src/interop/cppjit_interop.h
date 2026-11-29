@@ -54,6 +54,14 @@ RPY_EXPORTED
 void LockInterpreter();
 RPY_EXPORTED
 void UnlockInterpreter();
+// Temporarily release all levels of the interpreter lock held by the current
+// thread (e.g. while running C++ user code such as RDataFrame event loops, whose
+// worker threads take ROOT's gCoreMutex); returns the number of levels released,
+// to be passed back to ResumeInterpreter().
+RPY_EXPORTED
+size_t SuspendInterpreter();
+RPY_EXPORTED
+void ResumeInterpreter(size_t depth);
 RPY_EXPORTED
 std::string ToString(TCppScope_t klass, TCppObject_t obj);
 

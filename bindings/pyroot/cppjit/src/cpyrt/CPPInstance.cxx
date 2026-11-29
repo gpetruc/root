@@ -3,6 +3,7 @@
 
 using namespace cppjit;
 #include "CPPInstance.h"
+#include "InterpGuard.h"
 #include "CPPOverload.h"
 #include "CPPScope.h"
 #include "Compatibility.h"
@@ -214,6 +215,9 @@ void cpyrt::CPPInstance::SetDispatchPtr(void* ptr) {
 
 //----------------------------------------------------------------------------
 void cpyrt::op_dealloc_nofree(CPPInstance* pyobj) {
+  // Guarded: mutates the shared MemoryRegulator bookkeeping and calls into the
+  // interpreter (destructors).
+  cpyrt::InterpGuard guard;
   // Destroy the held C++ object, if owned; does not deallocate the proxy.
 
   interop::TCppScope_t klass = pyobj->ObjectIsA(false /* check_smart */);
@@ -272,6 +276,7 @@ static int op_nonzero(CPPInstance* self) {
 
 //= cpyrt object explicit destruction =====================================
 static PyObject* op_destruct(CPPInstance* self) {
+  cpyrt::InterpGuard guard;
   // User access to force deletion of the object. Needed in case of a true
   // garbage collector (like in PyPy), to allow the user control over when
   // the C++ destructor is called. This method requires that the C++ object
@@ -283,6 +288,7 @@ static PyObject* op_destruct(CPPInstance* self) {
 //= cpyrt object dispatch support =========================================
 static PyObject* op_dispatch(PyObject* self, PyObject* args,
                              PyObject* /* kwds */) {
+  cpyrt::InterpGuard guard;
   // User-side __dispatch__ method to allow selection of a specific overloaded
   // method. The actual selection is in the __overload__() method of
   // CPPOverload.
@@ -354,6 +360,7 @@ static PyObject* op_reshape(CPPInstance* self, PyObject* shape) {
 }
 
 static PyObject* op_item(CPPInstance* self, Py_ssize_t idx) {
+  cpyrt::InterpGuard guard;
   // In C, it is common to represent an array of structs as a pointer to the
   // first object in the array. If the caller indexes a pointer to an object
   // that does not define indexing, then highly likely such C-style indexing is
@@ -442,6 +449,7 @@ static PyMethodDef op_methods[] = {
 
 //= cpyrt object proxy construction/destruction ===========================
 static CPPInstance* op_new(PyTypeObject* subtype, PyObject*, PyObject*) {
+  cpyrt::InterpGuard guard;
   // Create a new object proxy (holder only).
   CPPInstance* pyobj = (CPPInstance*)subtype->tp_alloc(subtype, 0);
   pyobj->fObject = nullptr;
@@ -715,6 +723,7 @@ static PyObject* op_richcompare(CPPInstance* self, PyObject* other, int op) {
 
 //----------------------------------------------------------------------------
 static PyObject* op_repr(CPPInstance* self) {
+  cpyrt::InterpGuard guard;
   // Build a representation string of the object proxy that shows the address
   // of the C++ object that is held, as well as its type.
   PyObject* pyclass = (PyObject*)Py_TYPE(self);
@@ -840,6 +849,7 @@ static inline void ScopeFlagSet(CPPInstance* self, CPPScope::EFlags flag) {
 }
 
 static PyObject* op_str(CPPInstance* self) {
+  cpyrt::InterpGuard guard;
   // There are three possible options here:
   //   1. Available operator<< to convert through an ostringstream
   //   2. Cling's pretty printing

@@ -10,6 +10,7 @@ using namespace cppjit;
 #include "PyCallable.h"
 #include "PyStrings.h"
 #include "TemplateProxy.h"
+#include "InterpGuard.h"
 #include "Utility.h"
 #include "cppjit_interop.h"
 
@@ -441,6 +442,7 @@ static int tpp_clear(TemplateProxy* pytmpl) {
 
 //----------------------------------------------------------------------------
 static void tpp_dealloc(TemplateProxy* pytmpl) {
+  cpyrt::InterpGuard guard;
   // Destroy the given template method proxy.
   if (pytmpl->fWeakrefList)
     PyObject_ClearWeakRefs((PyObject*)pytmpl);
@@ -596,6 +598,7 @@ static inline PyObject* CallMethodImp(TemplateProxy* pytmpl, PyObject*& pymeth,
 
 static PyObject* tpp_vectorcall(TemplateProxy* pytmpl, PyObject* const* args,
                                 size_t nargsf, PyObject* kwds) {
+  cpyrt::InterpGuard guard;
   // Dispatcher to the actual member method, several uses possible; in order:
   //
   // case 1: explicit template previously selected through subscript
@@ -785,6 +788,7 @@ static PyObject* tpp_vectorcall(TemplateProxy* pytmpl, PyObject* const* args,
 //----------------------------------------------------------------------------
 static TemplateProxy* tpp_descr_get(TemplateProxy* pytmpl, PyObject* pyobj,
                                     PyObject*) {
+  cpyrt::InterpGuard guard;
   // create and use a new template proxy (language requirement)
   TemplateProxy* newPyTmpl =
       (TemplateProxy*)TemplateProxy_Type.tp_alloc(&TemplateProxy_Type, 0);
@@ -811,6 +815,7 @@ static TemplateProxy* tpp_descr_get(TemplateProxy* pytmpl, PyObject* pyobj,
 
 //----------------------------------------------------------------------------
 static PyObject* tpp_subscript(TemplateProxy* pytmpl, PyObject* args) {
+  cpyrt::InterpGuard guard;
   // Explicit template member lookup/instantiation; works by re-bounding. This
   // method can not cache overloads as instantiations need not be unique for the
   // argument types due to template specializations.

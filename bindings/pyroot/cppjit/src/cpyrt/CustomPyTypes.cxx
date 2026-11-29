@@ -5,6 +5,7 @@ using namespace cppjit;
 #include "CPPInstance.h"
 #include "Converters.h"
 #include "CustomPyTypes.h"
+#include "InterpGuard.h"
 #include "ProxyWrappers.h"
 #include "PyStrings.h"
 
@@ -25,6 +26,7 @@ namespace cppjit::cpyrt {
 //- custom type representing typedef to pointer of class ---------------------
 static PyObject* tptc_call(typedefpointertoclassobject* self, PyObject* args,
                            PyObject* /* kwds */) {
+  cpyrt::InterpGuard guard;
   long long addr = 0;
   if (!PyArg_ParseTuple(args, const_cast<char*>("|L"), &addr))
     return nullptr;
@@ -34,12 +36,14 @@ static PyObject* tptc_call(typedefpointertoclassobject* self, PyObject* args,
 
 //-----------------------------------------------------------------------------
 static PyObject* tptc_getcppname(typedefpointertoclassobject* self, void*) {
+  cpyrt::InterpGuard guard;
   return PyUnicode_FromString(
       (interop::GetScopedFinalName(self->fCppType) + "*").c_str());
 }
 
 //-----------------------------------------------------------------------------
 static PyObject* tptc_name(typedefpointertoclassobject* self, void*) {
+  cpyrt::InterpGuard guard;
   PyObject* pyclass = cpyrt::GetScopeProxy(self->fCppType);
   if (pyclass) {
     PyObject* pyname = PyObject_GetAttr(pyclass, PyStrings::gName);
@@ -117,6 +121,8 @@ static int numfree = 0;
 
 //-----------------------------------------------------------------------------
 PyObject* CustomInstanceMethod_New(PyObject* func, PyObject* self, PyObject*) {
+  // Guarded: the free list below is shared mutable state.
+  cpyrt::InterpGuard guard;
   // from instancemethod, but with custom type (at issue is that instancemethod
   // is not meant to be derived from)
   PyMethodObject* im;
@@ -147,6 +153,8 @@ PyObject* CustomInstanceMethod_New(PyObject* func, PyObject* self, PyObject*) {
 
 //-----------------------------------------------------------------------------
 static void im_dealloc(PyMethodObject* im) {
+  // Guarded: the free list below is shared mutable state.
+  cpyrt::InterpGuard guard;
   // from instancemethod, but with custom type (at issue is that instancemethod
   // is not meant to be derived from)
   PyObject_GC_UnTrack(im);
@@ -168,6 +176,7 @@ static void im_dealloc(PyMethodObject* im) {
 
 //-----------------------------------------------------------------------------
 static PyObject* im_call(PyObject* meth, PyObject* args, PyObject* kw) {
+  cpyrt::InterpGuard guard;
   // The mapping from a method to a function involves reshuffling of self back
   // into the list of arguments. However, the pythonized methods will then have
   // to undo that shuffling, which is inefficient. This method is the same as
@@ -215,6 +224,7 @@ static PyObject* im_call(PyObject* meth, PyObject* args, PyObject* kw) {
 //-----------------------------------------------------------------------------
 static PyObject* im_descr_get(PyObject* meth, PyObject* obj,
                               PyObject* pyclass) {
+  cpyrt::InterpGuard guard;
   // from instancemethod: don't rebind an already bound method, or an unbound
   // method of a class that's not a base class of pyclass
   if (CustomInstanceMethod_GET_SELF(meth)) {

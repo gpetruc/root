@@ -9,6 +9,7 @@ using namespace cppjit;
 #include "CPPFunction.h"
 #include "CPPGetSetItem.h"
 #include "CPPInstance.h"
+#include "InterpGuard.h"
 #include "CPPMethod.h"
 #include "CPPOperator.h"
 #include "CPPOverload.h"
@@ -597,6 +598,7 @@ PyObject* CppType_To_PyObject(interop::TCppType_t type, std::string name,
 //----------------------------------------------------------------------------
 PyObject* cpyrt::CreateScopeProxy(PyObject*, PyObject* args) {
   // Build a python shadow class for the named C++ class.
+  cpyrt::InterpGuard guard;
   std::string cname = PyUnicode_AsUTF8(PyTuple_GetItem(args, 0));
   if (PyErr_Occurred())
     return nullptr;
@@ -608,6 +610,7 @@ PyObject* cpyrt::CreateScopeProxy(PyObject*, PyObject* args) {
 PyObject* cpyrt::CreateScopeProxy(const std::string& name, PyObject* parent,
                                   const unsigned flags) {
   // Build a python shadow class for the named C++ class or namespace.
+  cpyrt::InterpGuard guard;
 
   // determine complete scope name, if a python parent has been given
   interop::TCppScope_t parent_scope;
@@ -666,6 +669,7 @@ PyObject* cpyrt::CreateScopeProxy(interop::TCppScope_t scope, PyObject* parent,
                                   const unsigned flags) {
   // Convenience function with a lookup first through the known existing
   // proxies.
+  cpyrt::InterpGuard guard;
   PyObject* pyclass = GetScopeProxy(scope);
   if (pyclass)
     return pyclass;
@@ -890,6 +894,7 @@ PyObject* cpyrt::CreateExcScopeProxy(PyObject* pyscope, PyObject* pyname,
 PyObject* cpyrt::BindCppObjectNoCast(interop::TCppObject_t address,
                                      interop::TCppScope_t klass,
                                      const unsigned flags) {
+  cpyrt::InterpGuard guard;
   // only known or knowable objects will be bound (null object is ok)
   if (!klass) {
     PyErr_SetString(PyExc_TypeError, "attempt to bind C++ object w/o class");
@@ -1018,6 +1023,7 @@ PyObject* cpyrt::BindCppObjectNoCast(interop::TCppObject_t address,
 PyObject* cpyrt::BindCppObject(interop::TCppObject_t address,
                                interop::TCppScope_t klass,
                                const unsigned flags) {
+  cpyrt::InterpGuard guard;
   // if the object is a null pointer, return a typed one (as needed for
   // overloading)
   if (!address)
@@ -1061,6 +1067,7 @@ PyObject* cpyrt::BindCppObject(interop::TCppObject_t address,
 //----------------------------------------------------------------------------
 PyObject* cpyrt::BindCppObjectArray(interop::TCppObject_t address,
                                     interop::TCppScope_t klass, cdims_t dims) {
+  cpyrt::InterpGuard guard;
   // TODO: this function exists for symmetry; need to figure out if it's useful
   return TupleOfInstances_New(address, klass, dims);
 }

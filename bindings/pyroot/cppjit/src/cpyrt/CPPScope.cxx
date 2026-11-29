@@ -7,6 +7,7 @@ using namespace cppjit;
 #include "CPPFunction.h"
 #include "CPPOverload.h"
 #include "CPPScope.h"
+#include "InterpGuard.h"
 #include "CustomPyTypes.h"
 #include "Dispatcher.h"
 #include "ProxyWrappers.h"
@@ -95,6 +96,7 @@ static void meta_dealloc(CPPScope* scope) {
 
 //-----------------------------------------------------------------------------
 static PyObject* meta_getcppname(CPPScope* scope, void*) {
+  cpyrt::InterpGuard guard;
   if ((void*)scope == (void*)&CPPInstance_Type)
     return PyUnicode_FromString("CPPInstance_Type");
   return PyUnicode_FromString(
@@ -165,6 +167,7 @@ static int meta_setmodule(CPPScope* scope, PyObject* value, void*) {
 
 //----------------------------------------------------------------------------
 static PyObject* meta_repr(CPPScope* scope) {
+  cpyrt::InterpGuard guard;
   // Specialized b/c type_repr expects __module__ to live in the dictionary,
   // whereas it is a property (to save memory).
   if ((void*)scope == (void*)&CPPInstance_Type)
@@ -196,6 +199,7 @@ static PyObject* meta_repr(CPPScope* scope) {
 
 //= cpyrt type metaclass behavior =========================================
 static PyObject* pt_new(PyTypeObject* subtype, PyObject* args, PyObject* kwds) {
+  cpyrt::InterpGuard guard;
   // Called when CPPScope acts as a metaclass; since type_new always resets
   // tp_alloc, and since it does not call tp_init on types, the metaclass is
   // being fixed up here, and the class is initialized here as well.
@@ -390,6 +394,9 @@ static bool HasPythonAttrInUsing(PyObject* pyclass, PyObject* pyname,
 
 //----------------------------------------------------------------------------
 static PyObject* meta_getattro(PyObject* pyclass, PyObject* pyname) {
+  // Serialize: this lazily creates and caches scope proxies (see CreateScopeProxy
+  // and Pythonize), which is not thread-safe (e.g. free-threaded Python).
+  cpyrt::InterpGuard guard;
   // normal type-based lookup
   PyObject* attr = PyType_Type.tp_getattro(pyclass, pyname);
   if (pyclass == (PyObject*)&CPPInstance_Type)
@@ -617,6 +624,7 @@ static PyObject* meta_getattro(PyObject* pyclass, PyObject* pyname) {
 
 //----------------------------------------------------------------------------
 static int meta_setattro(PyObject* pyclass, PyObject* pyname, PyObject* pyval) {
+  cpyrt::InterpGuard guard;
   // Global data and static data in namespaces is found lazily, thus if the
   // first use is setting of the global data by the user, it will not be
   // reflected on the C++ side, b/c there is no descriptor yet. This triggers

@@ -12,6 +12,7 @@ using namespace cppjit;
 #include "TypeManip.h"
 #include "Utility.h"
 #include "cppjit_interop.h"
+#include "InterpGuard.h"
 
 #include "cpyrt/PyException.h"
 
@@ -448,6 +449,8 @@ PyObject* cpyrt::CPPMethod::Reflex(interop::Reflex::RequestId_t request,
 
 //----------------------------------------------------------------------------
 int cpyrt::CPPMethod::GetPriority() {
+  // TODO: profile this method (it's expensive, but should be called too often)
+  cpyrt::InterpGuard guard;
   // To help with overload selection, methods are given a priority based on the
   // affinity of Python and C++ types. Priority only matters for methods that
   // have an equal number of arguments and types that are possible substitutes
@@ -979,6 +982,10 @@ PyObject* cpyrt::CPPMethod::Execute(void* self, ptrdiff_t offset,
 PyObject* cpyrt::CPPMethod::Call(CPPInstance*& self, cpyrt_PyArgs_t args,
                                  size_t nargsf, PyObject* kwds,
                                  CallContext* ctxt) {
+  // Serialize all Python->C++ calls: the method lookup state, the argument
+  // converters and the C++ interpreter behind them are not thread-safe (e.g.
+  // with free-threaded Python, several threads may call into C++ at once).
+  cpyrt::InterpGuard guard;
   // setup as necessary
   if (fArgsRequired == -1 && !Initialize(ctxt))
     return nullptr;
@@ -1030,7 +1037,13 @@ PyObject* cpyrt::CPPMethod::Call(CPPInstance*& self, cpyrt_PyArgs_t args,
 
   // actual call; recycle self instead of returning new object for same address
   // objects
-  CPPInstance* pyobj = (CPPInstance*)Execute(object, offset, ctxt);
+  CPPInstance* pyobj;
+  {
+    // do not hold the interpreter lock while the C++ call runs (user code,
+    // e.g. an RDataFrame event loop taking gCoreMutex on its worker threads)
+    cpyrt::InterpSuspender suspend;
+    pyobj = (CPPInstance*)Execute(object, offset, ctxt);
+  }
   if (CPPInstance_Check(pyobj) && derived && pyobj->ObjectIsA() == derived &&
       pyobj->GetObject() == object) {
     Py_INCREF((PyObject*)self);

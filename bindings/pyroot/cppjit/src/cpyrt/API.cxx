@@ -6,6 +6,7 @@ using namespace cppjit;
 #define CPYRT_INTERNAL 1
 #include "cpyrt/API.h"
 #undef CPYRT_INTERNAL
+#include "InterpGuard.h"
 
 #include "CPPInstance.h"
 #include "CPPOverload.h"
@@ -90,6 +91,7 @@ static bool Initialize() {
 
 //- C++ access to cppjit objects ---------------------------------------------
 std::string cpyrt::Instance_GetScopedFinalName(PyObject* pyobject) {
+  cpyrt::InterpGuard guard;
   if (!Instance_Check(pyobject)) {
     PyErr_SetString(
         PyExc_TypeError,
@@ -120,6 +122,7 @@ void* cpyrt::Instance_AsVoidPtr(PyObject* pyobject) {
 //-----------------------------------------------------------------------------
 PyObject* cpyrt::Instance_FromVoidPtr(void* addr, const std::string& classname,
                                       bool python_owns) {
+  cpyrt::InterpGuard guard;
   // Bind the addr to a python object of class defined by classname.
   if (!Initialize())
     return nullptr;
@@ -141,6 +144,7 @@ PyObject* cpyrt::Instance_FromVoidPtr(void* addr, const std::string& classname,
 PyObject* cpyrt::Instance_FromVoidPtr(void* addr,
                                       interop::TCppScope_t klass_scope,
                                       bool python_owns) {
+  cpyrt::InterpGuard guard;
   // Bind the addr to a python object of class defined by classname.
   if (!Initialize())
     return nullptr;
@@ -308,6 +312,7 @@ void cpyrt::Instance_SetReduceMethod(PyCFunction reduceMethod) {
 
 //- access to the python interpreter ----------------------------------------
 bool cpyrt::Import(const std::string& mod_name) {
+  cpyrt::InterpGuard guard;
   // Import the named python module and create Cling equivalents for its
   // classes.
   if (!Initialize())
@@ -366,6 +371,7 @@ bool cpyrt::Import(const std::string& mod_name) {
 //-----------------------------------------------------------------------------
 void cpyrt::ExecScript(const std::string& name,
                        const std::vector<std::string>& args) {
+  cpyrt::InterpGuard guard;
   // Execute a python stand-alone script, with argv CLI arguments.
   //
   // example of use:
@@ -446,6 +452,7 @@ void cpyrt::ExecScript(const std::string& name,
 //-----------------------------------------------------------------------------
 bool cpyrt::Exec(const std::string& cmd) {
   // Execute a python statement (e.g. "import noddy").
+  cpyrt::InterpGuard guard;
   if (!Initialize())
     return false;
 
@@ -468,6 +475,7 @@ bool cpyrt::Exec(const std::string& cmd) {
 void cpyrt::Prompt() {
   // Enter an interactive python session (exit with ^D). State is preserved
   // between successive calls.
+  cpyrt::InterpGuard guard;
   if (!Initialize())
     return;
 

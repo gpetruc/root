@@ -5,6 +5,7 @@
 #include "PyCallable.h"
 
 // Standard
+#include <atomic>
 #include <map>
 #include <string>
 #include <utility>
@@ -48,7 +49,7 @@ public:
 
   struct MethodInfo_t {
     MethodInfo_t() : fDoc(nullptr), fFlags(CallContext::kNone) {
-      fRefCount = new int(1);
+      fRefCount = new std::atomic<int>(1);
     }
     ~MethodInfo_t();
 
@@ -58,7 +59,11 @@ public:
     PyObject* fDoc;
     uint32_t fFlags;
 
-    int* fRefCount;
+    // atomic: the method info is shared between all proxy copies of the same
+    // overloaded method, and those copies are created (descriptor lookup) and
+    // destroyed (arbitrary Python decref) from any thread with free-threaded
+    // CPython
+    std::atomic<int>* fRefCount;
 
   private:
     MethodInfo_t(const MethodInfo_t&) = delete;

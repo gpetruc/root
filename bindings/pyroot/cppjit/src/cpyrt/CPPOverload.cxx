@@ -4,6 +4,7 @@
 using namespace cppjit;
 #include "CPPInstance.h"
 #include "CPPOverload.h"
+#include "InterpGuard.h"
 #include "CallContext.h"
 #include "PyStrings.h"
 #include "Utility.h"
@@ -212,6 +213,7 @@ static inline PyObject* HandleReturn(CPPOverload* pymeth, CPPInstance* im_self,
 
 //= cpyrt method proxy object behaviour ===================================
 static PyObject* mp_name(CPPOverload* pymeth, void*) {
+  cpyrt::InterpGuard guard;
   return PyUnicode_FromString(pymeth->GetName().c_str());
 }
 
@@ -223,6 +225,7 @@ static PyObject* mp_module(CPPOverload* /* pymeth */, void*) {
 
 //----------------------------------------------------------------------------
 static PyObject* mp_doc(CPPOverload* pymeth, void*) {
+  cpyrt::InterpGuard guard;
   if (pymeth->fMethodInfo->fDoc) {
     Py_INCREF(pymeth->fMethodInfo->fDoc);
     return pymeth->fMethodInfo->fDoc;
@@ -313,6 +316,7 @@ static PyObject* mp_func_overloads_types(CPPOverload* pymeth) {
 
 //----------------------------------------------------------------------------
 static PyObject* mp_meth_func(CPPOverload* pymeth, void*) {
+  cpyrt::InterpGuard guard;
   // Create a new method proxy to be returned.
   CPPOverload* newPyMeth =
       (CPPOverload*)CPPOverload_Type.tp_alloc(&CPPOverload_Type, 0);
@@ -330,6 +334,7 @@ static PyObject* mp_meth_func(CPPOverload* pymeth, void*) {
 
 //----------------------------------------------------------------------------
 static PyObject* mp_meth_self(CPPOverload* pymeth, void*) {
+  cpyrt::InterpGuard guard;
   // Return the bound self, if any; in case of pseudo-function role, pretend
   // that the data member im_self does not exist.
   if (IsPseudoFunc(pymeth)) {
@@ -347,6 +352,7 @@ static PyObject* mp_meth_self(CPPOverload* pymeth, void*) {
 
 //----------------------------------------------------------------------------
 static PyObject* mp_meth_class(CPPOverload* pymeth, void*) {
+  cpyrt::InterpGuard guard;
   // Return scoping class; in case of pseudo-function role, pretend that there
   // is no encompassing class (i.e. global scope).
   if (!IsPseudoFunc(pymeth) && pymeth->fMethodInfo->fMethods.size()) {
@@ -485,6 +491,7 @@ CPPJIT_BOOLEAN_PROPERTY(sig2exc,  CallContext::kProtected,   "__sig2exc__")
 // clang-format on
 
 static PyObject* mp_getcppname(CPPOverload* pymeth, void*) {
+  cpyrt::InterpGuard guard;
   if ((void*)pymeth == (void*)&CPPOverload_Type)
     return PyUnicode_FromString("CPPOverload_Type");
 
@@ -546,6 +553,11 @@ static PyGetSetDef mp_getset[] = {
 //= cpyrt method proxy function behavior ==================================
 static PyObject* mp_vectorcall(CPPOverload* pymeth, PyObject* const* args,
                                size_t nargsf, PyObject* kwds) {
+  cpyrt::InterpGuard guard;
+  if (cpyrt_PyArgs_GET_SIZE(args, nargsf) == 0 && cpyrt_PyArgs_GET_SIZE(args, nargsf) == 0) {
+     std::fprintf(stderr, "[mp_vectorcall] called with 0 args: %s nargsf=%zu\n",
+                  pymeth->fMethodInfo ? "(meth)" : "(null)", (size_t)nargsf);
+  }
   // Call the appropriate overload of this method.
 
   // If called from a descriptor, then this could be a bound function with
@@ -718,6 +730,8 @@ static PyObject* mp_str(CPPOverload* cppinst) {
 //----------------------------------------------------------------------------
 static CPPOverload* mp_descr_get(CPPOverload* pymeth, CPPInstance* pyobj,
                                  PyObject*) {
+  // Guarded: shares fMethodInfo (manual refcount) and uses the static free list.
+  cpyrt::InterpGuard guard;
   // Descriptor; create and return a new, possibly bound, method proxy. This
   // method has evolved with versions of python as follows:
   //
@@ -786,6 +800,8 @@ static CPPOverload* mp_new(PyTypeObject*, PyObject*, PyObject*) {
 
 //----------------------------------------------------------------------------
 static void mp_dealloc(CPPOverload* pymeth) {
+  // Guarded: the fMethodInfo refcount and the static free list are shared state.
+  cpyrt::InterpGuard guard;
   // Deallocate memory held by method proxy object.
   PyObject_GC_UnTrack(pymeth);
 

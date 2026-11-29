@@ -1,5 +1,6 @@
 // Bindings
 #include "cpyrt.h"
+#include "InterpGuard.h"
 
 using namespace cppjit;
 #include "CPPExcInstance.h"
@@ -17,6 +18,7 @@ namespace cppjit::cpyrt {
 
 //= cpyrt exception object proxy construction/destruction =================
 static PyObject* ep_new(PyTypeObject* subtype, PyObject* args, PyObject* kwds) {
+  cpyrt::InterpGuard guard;
   // Create a new exception object proxy (holder only).
   PyObject* pyobj =
       ((PyTypeObject*)PyExc_Exception)->tp_new(subtype, nullptr, nullptr);
@@ -65,6 +67,7 @@ static int ep_traverse(CPPExcInstance* pyobj, visitproc visit, void* args) {
 
 //----------------------------------------------------------------------------
 static PyObject* ep_str(CPPExcInstance* self) {
+  cpyrt::InterpGuard guard;
   if (self->fCppInstance) {
     PyObject* what =
         PyObject_CallMethod((PyObject*)self, (char*)"what", nullptr);
@@ -92,6 +95,7 @@ static PyObject* ep_str(CPPExcInstance* self) {
 
 //----------------------------------------------------------------------------
 static PyObject* ep_repr(CPPExcInstance* self) {
+  cpyrt::InterpGuard guard;
   if (self->fCppInstance)
     return PyObject_Repr(self->fCppInstance);
   return PyType_Type.tp_repr((PyObject*)self);
@@ -99,6 +103,7 @@ static PyObject* ep_repr(CPPExcInstance* self) {
 
 //----------------------------------------------------------------------------
 static void ep_dealloc(CPPExcInstance* pyobj) {
+  cpyrt::InterpGuard guard;
   PyObject* tmp1 = pyobj->fCppInstance;
   PyObject* tmp2 = pyobj->fTopMessage;
 
@@ -120,6 +125,7 @@ static int ep_clear(CPPExcInstance* pyobj) {
 
 //= forwarding methods =======================================================
 static PyObject* ep_getattro(CPPExcInstance* self, PyObject* attr) {
+  cpyrt::InterpGuard guard;
   if (self->fCppInstance) {
     PyObject* res = PyObject_GetAttr(self->fCppInstance, attr);
     if (res)
@@ -132,6 +138,7 @@ static PyObject* ep_getattro(CPPExcInstance* self, PyObject* attr) {
 
 //----------------------------------------------------------------------------
 static int ep_setattro(CPPExcInstance* self, PyObject* attr, PyObject* value) {
+  cpyrt::InterpGuard guard;
   if (self->fCppInstance) {
     int res = PyObject_SetAttr(self->fCppInstance, attr, value);
     if (!res)

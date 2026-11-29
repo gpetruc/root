@@ -1,5 +1,6 @@
 // Bindings
 #include "cpyrt.h"
+#include "InterpGuard.h"
 
 using namespace cppjit;
 #include "CPPClassMethod.h"
@@ -47,7 +48,11 @@ PyObject* cpyrt::CPPClassMethod::Call(CPPInstance*& self, cpyrt_PyArgs_t args,
     return nullptr;
 
   // execute function
-  return this->Execute(nullptr, 0, ctxt);
+  {
+    // do not hold the interpreter lock while the C++ call runs (user code)
+    cpyrt::InterpSuspender suspend;
+    return this->Execute(nullptr, 0, ctxt);
+  }
 }
 
 //----------------------------------------------------------------------------

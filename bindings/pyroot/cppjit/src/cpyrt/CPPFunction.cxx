@@ -1,5 +1,6 @@
 // Bindings
 #include "cpyrt.h"
+#include "InterpGuard.h"
 
 using namespace cppjit;
 #include "CPPFunction.h"
@@ -72,7 +73,12 @@ PyObject* cpyrt::CPPFunction::Call(CPPInstance*& self, cpyrt_PyArgs_t args,
     return nullptr;
 
   // execute function
-  PyObject* result = this->Execute(nullptr, 0, ctxt);
+  PyObject* result;
+  {
+    // do not hold the interpreter lock while the C++ call runs (user code)
+    cpyrt::InterpSuspender suspend;
+    result = this->Execute(nullptr, 0, ctxt);
+  }
 
   // special case, if this method was inserted as a constructor, then if no self
   // was provided, it will be the first argument and may have been updated
@@ -133,5 +139,9 @@ PyObject* cpyrt::CPPReverseBinary::Call(CPPInstance*& self, cpyrt_PyArgs_t args,
     return nullptr;
 
   // execute function
-  return this->Execute(nullptr, 0, ctxt);
+  {
+    // do not hold the interpreter lock while the C++ call runs (user code)
+    cpyrt::InterpSuspender suspend;
+    return this->Execute(nullptr, 0, ctxt);
+  }
 }

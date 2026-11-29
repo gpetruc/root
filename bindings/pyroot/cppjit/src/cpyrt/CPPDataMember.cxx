@@ -3,6 +3,7 @@
 
 using namespace cppjit;
 #include "CPPDataMember.h"
+#include "InterpGuard.h"
 #include "CPPEnum.h"
 #include "CPPInstance.h"
 #include "Dimensions.h"
@@ -35,6 +36,7 @@ enum ETypeDetails {
 //= cpyrt data member as Python property behavior =========================
 static PyObject* dm_get(CPPDataMember* dm, CPPInstance* pyobj,
                         PyObject* /* kls */) {
+  cpyrt::InterpGuard guard;
   // cache lookup for low level views
   if (pyobj && dm->fFlags & kIsCachable) {
     cpyrt::CI_DatamemberCache_t& cache = pyobj->GetDatamemberCache();
@@ -144,6 +146,7 @@ static PyObject* dm_get(CPPDataMember* dm, CPPInstance* pyobj,
 
 //-----------------------------------------------------------------------------
 static int dm_set(CPPDataMember* dm, CPPInstance* pyobj, PyObject* value) {
+  cpyrt::InterpGuard guard;
   // Set the value of the C++ datum held.
   const int errret = -1;
 

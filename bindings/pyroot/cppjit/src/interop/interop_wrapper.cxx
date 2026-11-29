@@ -29,6 +29,7 @@ static inline size_t CALL_NARGS(size_t nargs) { return nargs & ~DIRECT_CALL; }
 #include <cassert>
 #include <csignal>
 #include <cstdlib> // for getenv
+#include <Python.h>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -55,9 +56,19 @@ public:
     // ROOT::EnableThreadSafety), so remember for each acquisition what was
     // actually locked, to release exactly that in unlock().
     TVirtualMutex* global = gInterpreterMutex;
-    if (global)
+    PyThreadState* tstate = PyThreadState_GetUnchecked();
+    if (global) {
+      if (tstate)
+        PyEval_SaveThread(); // detach while blocking
       global->Lock();
+      if (tstate)
+        PyEval_RestoreThread(tstate);
+    }
+    if (tstate)
+      PyEval_SaveThread();
     fLocal.lock();
+    if (tstate)
+      PyEval_RestoreThread(tstate);
     fGlobalLocked.push_back(global);
   }
 
@@ -67,6 +78,23 @@ public:
     fLocal.unlock();
     if (global)
       global->UnLock();
+  }
+
+  // Temporarily release every level of this lock held by the current thread,
+  // returning how many were released (to be passed back to Resume()). Used
+  // around the invocation of C++ user code (e.g. RDataFrame event loops): those
+  // take gCoreMutex (= gInterpreterMutex) on their TBB worker threads, which
+  // would deadlock against a Python thread holding this lock across the call.
+  size_t Suspend() {
+    size_t depth = fGlobalLocked.size();
+    for (size_t i = 0; i < depth; ++i)
+      unlock();
+    return depth;
+  }
+
+  void Resume(size_t depth) {
+    for (size_t i = 0; i < depth; ++i)
+      lock();
   }
 
 private:
@@ -309,6 +337,10 @@ bool interop::Compile(const std::string& code, bool silent) {
 void interop::LockInterpreter() { InterOpMutex.lock(); }
 
 void interop::UnlockInterpreter() { InterOpMutex.unlock(); }
+
+size_t interop::SuspendInterpreter() { return InterOpMutex.Suspend(); }
+
+void interop::ResumeInterpreter(size_t depth) { InterOpMutex.Resume(depth); }
 
 std::string interop::ToString(TCppScope_t klass, TCppObject_t obj) {
   std::lock_guard<RInterOpMutex> Lock(InterOpMutex);

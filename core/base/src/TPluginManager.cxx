@@ -564,6 +564,8 @@ void TPluginManager::AddHandler(const char *base, const char *regexp,
                                 const char *className, const char *pluginName,
                                 const char *ctor, const char *origin)
 {
+   R__LOCKGUARD(ROOT::gCoreMutex);
+
    // make sure there is no previous handler for the same case
    RemoveHandler(base, regexp);
 
@@ -581,6 +583,8 @@ void TPluginManager::AddHandler(const char *base, const char *regexp,
 
 void TPluginManager::RemoveHandler(const char *base, const char *regexp)
 {
+   R__LOCKGUARD(ROOT::gCoreMutex);
+
    TIter next(fHandlers);
    TPluginHandler *h;
 
@@ -602,6 +606,8 @@ void TPluginManager::RemoveHandler(const char *base, const char *regexp)
 TPluginHandler *TPluginManager::FindHandler(const char *base, const char *uri)
 {
    LoadHandlersFromPluginDirs(base);
+
+   R__READ_LOCKGUARD(ROOT::gCoreMutex);
 
    TIter next(fHandlers);
    TPluginHandler *h;

@@ -40,6 +40,7 @@ TPosixThread or TWin32Thread).
 #include "TRWMutexImp.h"
 
 #include <cstdio>
+#include <mutex>
 
 #include <cstdarg>
 
@@ -300,6 +301,12 @@ TThread::TThread(Long_t id)
 
 void TThread::Initialize()
 {
+   // Serialize the (idempotent) initialization: several threads may call
+   // EnableThreadSafety/Initialize at the same time. A recursive mutex because
+   // Init() can re-enter this function on the same thread (via ROOT::GetROOT ->
+   // GetROOT2 -> EnableThreadSafety).
+   static std::recursive_mutex initMutex;
+   std::lock_guard<std::recursive_mutex> guard(initMutex);
    Init();
 }
 

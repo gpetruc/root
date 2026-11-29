@@ -879,17 +879,11 @@ void RLoopManager::CleanUpTask(TTreeReader *r, unsigned int slot)
 /// This method also clears the contents of GetCodeToJit().
 void RLoopManager::Jit()
 {
-   R__READ_LOCKGUARD(ROOT::gCoreMutex);
-   if (GetCodeToJit().empty() && GetCodeToDeclare().empty()) {
-      RunDeferredCalls();
-      R__LOG_INFO(RDFLogChannel()) << "Nothing to jit and execute.";
-      return;
-   }
-
+   // Hold the write lock for the whole method: the check of the global code buffers, the
+   // move of their contents and the jit itself must be atomic with respect to other
+   // RLoopManagers jitting concurrently (the previous read-then-write upgrade pattern did
+   // not guarantee mutual exclusion between the check and the move).
    R__WRITE_LOCKGUARD(ROOT::gCoreMutex);
-   // Check again if another thread has already cleared the global string
-   // with the code to JIT. Without this check, we could end up calling
-   // InterpreterCalc with an empty string, which would raise an exception.
    if (GetCodeToJit().empty() && GetCodeToDeclare().empty()) {
       RunDeferredCalls();
       R__LOG_INFO(RDFLogChannel()) << "Nothing to jit and execute.";
@@ -923,8 +917,14 @@ void RLoopManager::RunDeferredCalls()
       s.Start();
       const auto &funcMap = GetJitHelperFuncMap();
       for (auto &call : fJitHelperCalls) {
-         funcMap.at(call.fFunctionId)(call.fColNames, *call.fColRegister, *this, call.fJittedNode.get(),
-                                      &call.fExtraArgs);
+         auto funcIt = funcMap.find(call.fFunctionId);
+         if (funcIt == funcMap.end() || !funcIt->second) {
+            throw std::runtime_error(
+               "RDataFrame: lost track of the JIT helper function with id " + std::to_string(call.fFunctionId) +
+               ". All RDF objects that have not run their event loop yet should be considered in an invalid state.");
+         }
+         funcIt->second(call.fColNames, *call.fColRegister, *this, call.fJittedNode.get(),
+                       &call.fExtraArgs);
       }
       s.Stop();
       const auto realTime = s.RealTime();
@@ -1097,33 +1097,38 @@ void RLoopManager::RegisterJitHelperCall(const std::string &funcBody,
                                          const std::vector<std::string> &colNames, std::shared_ptr<void> jittedNode,
                                          std::shared_ptr<void> argument)
 {
+   // The lookup, the id assignment, the insertion and the code generation must all happen
+   // atomically with respect to other threads registering helper calls: with a read-lock
+   // check followed by a write-lock insertion two threads could both decide to create a new
+   // entry for the same function body, and the second insertion would silently fail (the
+   // assert below is compiled out in release builds), producing two different registrator
+   // ids for the same body (and, since ids are assigned from the map size, the same id for
+   // two different bodies), i.e. duplicate or clashing jit function names.
+   R__WRITE_LOCKGUARD(ROOT::gCoreMutex);
+
    auto &funcBodyToFuncIdMap = GetJitFuncBodyToFuncIdMap();
-   {
-      R__READ_LOCKGUARD(ROOT::gCoreMutex);
-      auto match = funcBodyToFuncIdMap.find(fStringHasher(funcBody));
-      if (match != funcBodyToFuncIdMap.end()) {
-         R__WRITE_LOCKGUARD(ROOT::gCoreMutex); // modifying fJitHelperCalls
-         std::string funcName = "jitNodeRegistrator_" + std::to_string(match->second);
-         R__LOG_DEBUG(0, RDFLogChannel()) << "JIT helper " << funcName << " was already registered.";
-         fJitHelperCalls.emplace_back(match->second, std::move(colRegister), colNames, jittedNode, argument);
-         return;
-      }
-   }
-
-   {
-      // Register lazily a JIT helper
-      R__WRITE_LOCKGUARD(ROOT::gCoreMutex);
-      auto registratorId = funcBodyToFuncIdMap.size();
+   const std::size_t funcHash = fStringHasher(funcBody);
+   std::size_t registratorId;
+   auto match = funcBodyToFuncIdMap.find(funcHash);
+   if (match != funcBodyToFuncIdMap.end()) {
+      registratorId = match->second;
       std::string funcName = "jitNodeRegistrator_" + std::to_string(registratorId);
-      [[maybe_unused]] auto res = funcBodyToFuncIdMap.insert({fStringHasher(funcBody), registratorId});
-      assert(res.second);
-
-      std::string toDeclare = "namespace R_rdf {\n  void " + funcName + funcBody + "\n}\n";
-      R__LOG_DEBUG(0, RDFLogChannel()) << "Registering deferred JIT helper:\n" << toDeclare;
-
-      GetCodeToDeclare().append(toDeclare);
+      R__LOG_DEBUG(0, RDFLogChannel()) << "JIT helper " << funcName << " was already registered.";
       fJitHelperCalls.emplace_back(registratorId, std::move(colRegister), colNames, jittedNode, argument);
+      return;
    }
+
+   // Register lazily a JIT helper
+   registratorId = funcBodyToFuncIdMap.size();
+   std::string funcName = "jitNodeRegistrator_" + std::to_string(registratorId);
+   [[maybe_unused]] auto res = funcBodyToFuncIdMap.insert({funcHash, registratorId});
+   assert(res.second);
+
+   std::string toDeclare = "namespace R_rdf {\n  void " + funcName + funcBody + "\n}\n";
+   R__LOG_DEBUG(0, RDFLogChannel()) << "Registering deferred JIT helper:\n" << toDeclare;
+
+   GetCodeToDeclare().append(toDeclare);
+   fJitHelperCalls.emplace_back(registratorId, std::move(colRegister), colNames, jittedNode, argument);
 }
 
 void RLoopManager::RegisterCallback(ULong64_t everyNEvents, std::function<void(unsigned int)> &&f)

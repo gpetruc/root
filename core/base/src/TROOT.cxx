@@ -72,6 +72,7 @@ of a main program creating an interactive version is shown below:
 #include "RConfigOptions.h"
 #include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <map>
 #include <sstream>
@@ -464,12 +465,32 @@ namespace Internal {
    }
 
    TROOT *GetROOT2() {
-      static Bool_t initInterpreter = kFALSE;
-      if (!initInterpreter) {
-         initInterpreter = kTRUE;
+      // The interpreter and the global mutexes must be initialized exactly once, even if
+      // the first uses of gROOT/gInterpreter come from several threads at the same time
+      // (e.g. building RDataFrame graphs concurrently). The initialization itself can
+      // re-enter this function on the same thread (e.g. via TCling::GetInterpreter), so a
+      // plain std::call_once would deadlock: use a recursive mutex plus a state flag, which
+      // lets the initializing thread re-enter while blocking all other threads until the
+      // initialization is complete.
+      enum class EInitState : int { NotStarted, InProgress, Done };
+      static std::recursive_mutex initMutex;
+      static std::atomic<EInitState> initState{EInitState::NotStarted};
+      if (initState.load(std::memory_order_acquire) == EInitState::Done)
+         return gROOTLocal;
+      std::lock_guard<std::recursive_mutex> guard(initMutex);
+      if (initState.load(std::memory_order_relaxed) == EInitState::NotStarted) {
+         initState.store(EInitState::InProgress, std::memory_order_relaxed);
          gROOTLocal->InitInterpreter();
-         // Load and init threads library
+         // Initialize the global mutexes (gGlobalMutex, gCoreMutex, gInterpreterMutex, gROOTMutex)
+         // unconditionally, so that the R__LOCKGUARD-family guards used throughout ROOT (e.g. in
+         // TClass, TPluginManager and TCling) are effective also when ROOT is used concurrently
+         // from multiple threads without an explicit call to EnableThreadSafety().
+         // This is done by initializing the thread infrastructure (TThread::Init, via
+         // EnableThreadSafety), which is idempotent and safe to call here.
+         ROOT::EnableThreadSafety();
+         // Load and init threads library if requested by the configuration
          gROOTLocal->InitThreads();
+         initState.store(EInitState::Done, std::memory_order_release);
       }
       return gROOTLocal;
    }
@@ -479,13 +500,28 @@ namespace Internal {
 
    static Func_t GetSymInLibImt(const char *funcname)
    {
-      const static bool loadSuccess = dlsym(RTLD_DEFAULT, "usedToIdentifyRootClingByDlSym")? false : 0 <= gSystem->Load("libImt");
-      if (loadSuccess) {
-         if (auto sym = gSystem->DynFindSymbol(nullptr, funcname)) {
-            return sym;
-         } else {
-            Error("GetSymInLibImt", "Cannot get symbol %s.", funcname);
-         }
+      // 0 = not loaded yet, 1 = load in progress, 2 = loaded ok, 3 = load failed.
+      // The state lives in a trivially-initialized static on purpose: loading libImt can
+      // re-enter this function on the same thread (via TSystem::Load -> TInterpreter::Instance
+      // -> GetROOT2 -> EnableThreadSafety), and re-entering the dynamic initialization of a
+      // function-local static raises __gnu_cxx::recursive_init_error.
+      static std::atomic<int> loadState{0};
+      int state = loadState.load(std::memory_order_acquire);
+      if (state == 0) {
+         loadState.store(1, std::memory_order_release); // load in progress
+         const bool ok = !dlsym(RTLD_DEFAULT, "usedToIdentifyRootClingByDlSym") && 0 <= gSystem->Load("libImt");
+         state = ok ? 2 : 3;
+         loadState.store(state, std::memory_order_release);
+      } else if (state == 1) {
+         // re-entered while the load is in progress on this same thread: don't recurse into TSystem::Load
+         return nullptr;
+      }
+      if (state == 3)
+         return nullptr;
+      if (auto sym = gSystem->DynFindSymbol(nullptr, funcname)) {
+         return sym;
+      } else {
+         Error("GetSymInLibImt", "Cannot get symbol %s.", funcname);
       }
       return nullptr;
    }
@@ -578,7 +614,14 @@ namespace Internal {
    // clang-format on
    void EnableThreadSafety()
    {
-      static void (*sym)() = (void(*)())Internal::GetSymInLibImt("ROOT_TThread_Initialize");
+      // Note: the function pointer is initialized to nullptr (trivial static initialization)
+      // and assigned lazily below, rather than being initialized by GetSymInLibImt in the static
+      // initializer itself: loading libImt can re-enter this function on the same thread (via
+      // TInterpreter::Instance -> GetROOT2 -> TROOT::InitThreads), and a function-local static
+      // under initialization must not be re-entered (it raises __gnu_cxx::recursive_init_error).
+      static void (*sym)() = nullptr;
+      if (!sym)
+         sym = (void(*)())Internal::GetSymInLibImt("ROOT_TThread_Initialize");
       if (sym)
          sym();
    }

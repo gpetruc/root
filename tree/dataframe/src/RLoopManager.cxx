@@ -884,10 +884,10 @@ void RLoopManager::Jit()
    // RLoopManagers jitting concurrently. Use double-checked locking: if the buffers are
    // empty under the read lock (the common case, e.g. on all event loops after the first
    // has consumed the code booked for the graphs), there is nothing to move and no write
-   // lock is needed. Note that a read-to-write lock *upgrade* in place (as in the previous
-   // implementation) does not guarantee mutual exclusion between the check and the move:
-   // the read lock must be released and the state re-checked after re-acquiring the write
-   // lock.
+   // lock is needed. Attention: do not attempt a read-to-write lock *upgrade* in place
+   // (e.g. R__READ_LOCKGUARD followed by R__WRITE_LOCKGUARD in the same scope). It does not
+   // guarantee mutual exclusion between the check and the move: the read lock must be released
+   // and the state re-checked after re-acquiring the write lock.
    {
       R__READ_LOCKGUARD(ROOT::gCoreMutex);
       if (GetCodeToJit().empty() && GetCodeToDeclare().empty()) {
@@ -928,18 +928,31 @@ void RLoopManager::Jit()
 
 void RLoopManager::RunDeferredCalls()
 {
+   // fast path: if there are no deferred calls, return immediately
+   // for this, a read lock is sufficient
+   {
+      std::shared_lock lock(fJitHelperCallsMutex);
+      if (fJitHelperCalls.empty())
+         return;
+   }
+
+   // slow path: there are deferred calls, we need to acquire a write lock to process them.
+   // we take first the gCoreMutex read lock for the global funcMap, before trying to acquire
+   // the fJitHelperCallsMutex write lock, to avoid deadlocks with other threads.
+   R__READ_LOCKGUARD(ROOT::gCoreMutex);
+   std::unique_lock lock(fJitHelperCallsMutex);
+   // check again in case another thread has already processed the calls while we were waiting for the lock
    if (!fJitHelperCalls.empty()) {
-      // funcMap is not thread-safe
-      R__READ_LOCKGUARD(ROOT::gCoreMutex);
       TStopwatch s;
       s.Start();
       const auto &funcMap = GetJitHelperFuncMap();
       for (auto &call : fJitHelperCalls) {
          auto funcIt = funcMap.find(call.fFunctionId);
          if (funcIt == funcMap.end() || !funcIt->second) {
-            throw std::runtime_error(
-               "RDataFrame: lost track of the JIT helper function with id " + std::to_string(call.fFunctionId) +
-               ". All RDF objects that have not run their event loop yet should be considered in an invalid state.");
+            throw std::runtime_error("RDataFrame: lost track of the JIT helper function with id " +
+                                     std::to_string(call.fFunctionId) +
+                                     ". All computation graphs that have not completed their execution yet should be "
+                                     "considered in an invalid state.");
          }
          funcIt->second(call.fColNames, *call.fColRegister, *this, call.fJittedNode.get(), &call.fExtraArgs);
       }
@@ -948,8 +961,6 @@ void RLoopManager::RunDeferredCalls()
       R__LOG_INFO(RDFLogChannel()) << fJitHelperCalls.size() << " deferred calls completed"
                                    << (realTime > 1e-3 ? " in " + std::to_string(realTime) + " seconds."
                                                        : " in less than 1ms.");
-      // Promoting to write lock to clear the vector
-      R__WRITE_LOCKGUARD(ROOT::gCoreMutex);
       fJitHelperCalls.clear();
    }
 }
@@ -1119,13 +1130,13 @@ void RLoopManager::RegisterJitHelperCall(const std::string &funcBody,
 
    // Fast path: the helper for this function body was already registered (the common case,
    // since the same small functions are typically registered by many graphs). The read lock
-   // suffices; fJitHelperCalls is a per-RLoopManager data member and graph building is not
-   // concurrent within a single RLoopManager, so appending to it needs no further locking.
+   // suffices; fJitHelperCalls is a per-RLoopManager data member with its own lock.
    {
       R__READ_LOCKGUARD(ROOT::gCoreMutex);
       if (auto match = funcBodyToFuncIdMap.find(funcHash); match != funcBodyToFuncIdMap.end()) {
          R__LOG_DEBUG(0, RDFLogChannel())
             << "JIT helper jitNodeRegistrator_" << match->second << " was already registered.";
+         std::unique_lock lock(fJitHelperCallsMutex);
          fJitHelperCalls.emplace_back(match->second, std::move(colRegister), colNames, jittedNode, argument);
          return;
       }
@@ -1149,6 +1160,7 @@ void RLoopManager::RegisterJitHelperCall(const std::string &funcBody,
       R__LOG_DEBUG(0, RDFLogChannel()) << "Registering deferred JIT helper:\n" << toDeclare;
       GetCodeToDeclare().append(toDeclare);
    }
+   std::unique_lock lock(fJitHelperCallsMutex);
    fJitHelperCalls.emplace_back(registratorId, std::move(colRegister), colNames, jittedNode, argument);
 }
 

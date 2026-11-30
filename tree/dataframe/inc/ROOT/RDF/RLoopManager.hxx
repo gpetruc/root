@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -240,6 +241,7 @@ class RLoopManager : public RNodeBase {
       DeferredJitCall &operator=(DeferredJitCall &&) noexcept;
       ~DeferredJitCall();
    };
+   std::shared_mutex fJitHelperCallsMutex{};
    std::vector<DeferredJitCall> fJitHelperCalls{};
    std::hash<std::string> fStringHasher{};
 

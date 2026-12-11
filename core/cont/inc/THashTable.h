@@ -42,10 +42,14 @@ private:
    Int_t       fUsedSlots;     //Number of used slots
    Int_t       fRehashLevel;   //Average collision rate which triggers rehash
 
-   Int_t       GetCheckedHashValue(TObject *obj) const;
-   Int_t       GetHashValue(const TObject *obj) const;
-   Int_t       GetHashValue(TString &s) const { return s.Hash() % fSize; }
-   Int_t       GetHashValue(const char *str) const { return ::Hash(str) % fSize; }
+   // These below only calculate the hash value, so they don't need any lock
+   ULong_t     GetCheckedHash(TObject *obj) const { return obj->CheckedHash(); }
+   ULong_t     GetHash(const TObject *obj) const { return obj->Hash(); }
+   ULong_t     GetHash(TString &s) const { return s.Hash(); }
+   ULong_t     GetHash(const char *str) const { return ::Hash(str); }
+   // These below use fSize, so they need a lock to avoid a race condition with Rehash()
+   Int_t       GetSlot(ULong_t hashValue) const { return hashValue % fSize; }
+   Int_t       GetHashValue(const TObject *obj) const { return GetSlot(GetHash(obj)); }
 
    void        AddImpl(Int_t slot, TObject *object);
 
@@ -90,19 +94,6 @@ inline Float_t THashTable::AverageCollisions() const
    else
       return 0.0;
 }
-
-inline Int_t THashTable::GetCheckedHashValue(TObject *obj) const
-{
-   Int_t i = Int_t(obj->CheckedHash() % fSize); // need intermediary i for Linux g++
-   return i;
-}
-
-inline Int_t THashTable::GetHashValue(const TObject *obj) const
-{
-   Int_t i = Int_t(obj->Hash() % fSize);  // need intermediary i for Linux g++
-   return i;
-}
-
 
 //////////////////////////////////////////////////////////////////////////
 //                                                                      //

@@ -95,6 +95,10 @@ bool AppendTypesSlow(const std::string& name,
                      std::vector<Cpp::TemplateArgInfo>& types,
                      TCppScope_t parent = nullptr);
 RPY_EXPORTED
+TCppMethod_t BestOverloadFunctionMatch(
+    const std::vector<TCppMethod_t>& candidates,
+    const std::vector<Cpp::TemplateArgInfo>& arg_types);
+RPY_EXPORTED
 TCppType_t GetComplexType(const std::string& element_type);
 RPY_EXPORTED
 TCppScope_t GetScope(const std::string& scope_name,

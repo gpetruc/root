@@ -717,40 +717,6 @@ interop::TCppFuncAddr_t cpyrt::CPPMethod::GetFunctionAddress() {
 }
 
 //----------------------------------------------------------------------------
-int cpyrt::CPPMethod::GetArgMatchScore(PyObject* args_tuple) {
-  Py_ssize_t n = PyTuple_Size(args_tuple);
-
-  int req_args = interop::GetMethodReqArgs(fMethod);
-
-  // Not enough arguments supplied: no match
-  if (req_args > n)
-    return INT_MAX;
-
-  size_t score = 0;
-  for (int i = 0; i < n; i++) {
-    PyObject* pItem = PyTuple_GetItem(args_tuple, i);
-    if (!PyUnicode_Check(pItem)) {
-      PyErr_SetString(PyExc_TypeError,
-                      "argument types should be in string format");
-      return INT_MAX;
-    }
-    std::string req_type(PyUnicode_AsUTF8(pItem));
-
-    size_t arg_score = interop::CompareMethodArgType(fMethod, i, req_type);
-
-    // Method is not compatible if even one argument does not match
-    if (arg_score >= 10) {
-      score = INT_MAX;
-      break;
-    }
-
-    score += arg_score;
-  }
-
-  return score;
-}
-
-//----------------------------------------------------------------------------
 bool cpyrt::CPPMethod::Initialize(CallContext* ctxt) {
   // done if cache is already setup
   if (fArgsRequired != -1)

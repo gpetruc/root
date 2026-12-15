@@ -85,6 +85,10 @@ public: // public, as the python C-API works with C structs
   vectorcallfunc fVectorCall;
 
 private:
+  // Select an overload with the C++ overload resolution on the argument types
+  CPPOverload *FindOverloadByArgTypes(const std::string &signature,
+                                      int want_const);
+
   CPPOverload() = delete;
 };
 

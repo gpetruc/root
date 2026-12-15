@@ -1861,6 +1861,13 @@ bool interop::IsStaticTemplate(TCppScope_t scope, const std::string& name) {
   return is_static;
 }
 
+interop::TCppMethod_t interop::BestOverloadFunctionMatch(
+    const std::vector<TCppMethod_t>& candidates,
+    const std::vector<Cpp::TemplateArgInfo>& arg_types) {
+  std::lock_guard<RInterOpMutex> Lock(InterOpMutex);
+  return Cpp::BestOverloadFunctionMatch(candidates, {}, arg_types);
+}
+
 interop::TCppMethod_t interop::GetMethodTemplate(TCppScope_t scope,
                                                  const std::string& name,
                                                  const std::string& proto) {

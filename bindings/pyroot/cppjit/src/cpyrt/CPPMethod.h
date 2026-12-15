@@ -68,8 +68,6 @@ public:
 
   PyCallable* Clone() override { return new CPPMethod(*this); }
 
-  int GetArgMatchScore(PyObject* args_tuple) override;
-
   bool IsSimilarFnType(cppjit::interop::TCppType_t fn_type) override {
     return cppjit::interop::IsSimilarFnTypes(
         fn_type, cppjit::interop::GetTypeFromScope(

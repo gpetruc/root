@@ -3,6 +3,7 @@
 
 using namespace cppjit;
 #include "CPPInstance.h"
+#include "CPPMethod.h"
 #include "CPPOverload.h"
 #include "CallContext.h"
 #include "PyStrings.h"
@@ -1066,6 +1067,16 @@ PyObject* cpyrt::CPPOverload::FindOverload(const std::string& signature,
     }
   }
 
+  if (!newmeth && !accept_any) {
+    // No declaration matches the exact spelling of the signature: fall back
+    // to the C++ overload resolution on the argument types, like an actual
+    // call with arguments of those types would (this is what the
+    // TemplateProxy path does for templates in GetMethodTemplate).
+    newmeth = FindOverloadByArgTypes(signature, want_const);
+    if (newmeth)
+      return (PyObject*)newmeth;
+  }
+
   if (!newmeth)
     PyErr_Format(PyExc_LookupError, "signature \"%s\" not found",
                  signature.c_str());
@@ -1073,68 +1084,85 @@ PyObject* cpyrt::CPPOverload::FindOverload(const std::string& signature,
   return (PyObject*)newmeth;
 }
 
-PyObject* cpyrt::CPPOverload::FindOverload(PyObject* args_tuple,
-                                           int want_const) {
-  Py_ssize_t n = PyTuple_Size(args_tuple);
-
-  CPPOverload::Methods_t& methods = fMethodInfo->fMethods;
-
-  // This value is set based on the maximum penalty in
-  // interop::CompareMethodArgType
-  Py_ssize_t min_score = INT_MAX;
-  bool found = false;
-  size_t best_method = 0, method_index = 0;
-
-  for (auto& meth : methods) {
+//----------------------------------------------------------------------------
+// Select the overload the C++ overload resolution would pick for a call with
+// arguments of the types named by 'signature'. Note that unlike FindOverload
+// this cannot report a call that is ambiguous for a C++ compiler:
+// BestOverloadFunctionMatch only returns one best candidate.
+cpyrt::CPPOverload *cpyrt::CPPOverload::FindOverloadByArgTypes(const std::string &signature,
+                                                       int want_const) {
+  // Same const-ness filtering as the exact-spelling lookup; the argument count
+  // and the conversions are checked by the overload resolution itself.
+  std::vector<interop::TCppMethod_t> candidates;
+  CPPOverload::Methods_t callables;
+  for (auto &meth : fMethodInfo->fMethods) {
     if (0 <= want_const) {
       bool isconst = meth->IsConst();
       if (!((want_const && isconst) || (!want_const && !isconst)))
         continue;
     }
-
-    int score = meth->GetArgMatchScore(args_tuple);
-
-    if (score < min_score) {
-      found = true;
-      min_score = score;
-      best_method = method_index;
-    }
-
-    method_index++;
+    // All PyCallable implementations are CPPMethods
+    interop::TCppMethod_t handle =
+        static_cast<cpyrt::CPPMethod *>(meth)->GetMethod();
+    if (!handle)
+      continue;
+    candidates.push_back(handle);
+    callables.push_back(meth);
   }
+  if (candidates.empty())
+    return nullptr;
 
-  if (!found) {
-    std::string sigargs("(");
+  // AppendTypesSlow splits the comma-separated list of argument types (commas
+  // inside template arguments included) and resolves each of them.
+  std::vector<Cpp::TemplateArgInfo> arg_types;
+  interop::AppendTypesSlow(signature, arg_types, /*parent=*/nullptr);
+  if (arg_types.empty() && !signature.empty())
+    return nullptr;
 
-    for (int i = 0; i < n; i++) {
-      PyObject* pItem = PyTuple_GetItem(args_tuple, i);
-      if (!PyUnicode_Check(pItem)) {
-        PyErr_Format(PyExc_LookupError,
-                     "argument types should be in string format");
-        return (PyObject*)nullptr;
+  interop::TCppMethod_t best =
+      interop::BestOverloadFunctionMatch(candidates, arg_types);
+  if (!best)
+    return nullptr;
+
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    if (candidates[i].data == best.data) {
+      CPPOverload *newmeth = mp_new(nullptr, nullptr, nullptr);
+      CPPOverload::Methods_t vec;
+      vec.push_back(callables[i]->Clone());
+      newmeth->Set(fMethodInfo->fName, vec);
+
+      if (fSelf) {
+        Py_INCREF(fSelf);
+        newmeth->fSelf = fSelf;
       }
-      std::string arg_type(PyUnicode_AsUTF8(pItem));
-      sigargs += arg_type + ", ";
+      newmeth->fMethodInfo->fFlags = fMethodInfo->fFlags;
+      return newmeth;
     }
-    sigargs += ")";
-
-    PyErr_Format(PyExc_LookupError, "signature with arguments \"%s\" not found",
-                 sigargs.c_str());
-    return (PyObject*)nullptr;
   }
 
-  CPPOverload* newmeth = mp_new(nullptr, nullptr, nullptr);
-  CPPOverload::Methods_t vec;
-  vec.push_back(methods[best_method]->Clone());
-  newmeth->Set(fMethodInfo->fName, vec);
+  return nullptr;
+}
 
-  if (fSelf) {
-    Py_INCREF(fSelf);
-    newmeth->fSelf = fSelf;
+//----------------------------------------------------------------------------
+PyObject* cpyrt::CPPOverload::FindOverload(PyObject* args_tuple,
+                                           int want_const) {
+  // A tuple of argument type names is the same as the comma-separated
+  // signature string: join the names and share the lookup path.
+  std::string signature;
+  Py_ssize_t n = PyTuple_Size(args_tuple);
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject* pItem = PyTuple_GetItem(args_tuple, i);
+    if (!PyUnicode_Check(pItem)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "argument types should be in string format");
+      return nullptr;
+    }
+    if (i)
+      signature += ", ";
+    signature += PyUnicode_AsUTF8(pItem);
   }
-  newmeth->fMethodInfo->fFlags = fMethodInfo->fFlags;
 
-  return (PyObject*)newmeth;
+  return FindOverload(signature, want_const);
 }
 
 //----------------------------------------------------------------------------

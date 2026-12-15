@@ -1,13 +1,7 @@
-import os
 import unittest
 
-import numba  # noqa: F401
 import numpy as np
 import ROOT
-from rdf_filter_pyz_helper import TYPE_TO_SYMBOL, CreateData, filter_dict
-
-# numba is not used directly, but tests can crash when ROOT is built with
-# builtin_llvm=OFF and numba is not imported at the beginning
 
 # C++ type name, used as type annotation of the Python callables passed to Filter
 DOUBLE = "double"
@@ -17,38 +11,6 @@ class PyFilter(unittest.TestCase):
     """
     Testing Pythonized Filters of RDF
     """
-
-    def test_with_dtypes(self):
-        """
-        Tests the pythonized filter with all the tree datatypes and
-        """
-        CreateData()
-        rdf = ROOT.RDataFrame("TestData", "./RDF_Filter_Pyz_TestData.root")
-        test_cols = [str(c) for c in rdf.GetColumnNames()]
-        for col_name in test_cols:
-            func = filter_dict[TYPE_TO_SYMBOL[col_name]]  # filter function
-            x = rdf.Mean(col_name).GetValue()
-            if col_name == "Bool_t":
-                x = True
-
-            def filter_x(col: rdf.GetColumnType(col_name)) -> bool:
-                return func(col, x)  # x is referenced from the enclosing scope
-
-            filtered = rdf.Filter(filter_x, [col_name])
-            res_root = filtered.AsNumpy()[col_name]
-            if not isinstance(x, bool):
-                filtered2 = rdf.Filter(f"{col_name} > {x}")
-            else:
-                if x:
-                    filtered2 = rdf.Filter(f"{col_name} == true")
-                else:
-                    filtered2 = rdf.Filter(f"{col_name} == false")
-            res_root2 = filtered2.AsNumpy()[col_name]
-            self.assertTrue(np.array_equal(res_root, res_root2))
-
-        os.remove("./RDF_Filter_Pyz_TestData.root")
-
-    # CPP Overload 1: Filter(callable, col_list = [], name = "") => 3 Possibilities
     def test_filter_overload1_a(self):
         """
         Test to verify the first overload (1.a) of filter
@@ -61,6 +23,7 @@ class PyFilter(unittest.TestCase):
 
         fil1 = rdf.Filter(x_greater_than_2, ["x"], "x is more than 2")
         self.assertTrue(np.array_equal(fil1.AsNumpy()["x"], np.array([3, 4])))
+
 
     def test_filter_overload1_b(self):
         """
@@ -75,6 +38,7 @@ class PyFilter(unittest.TestCase):
         fil1 = rdf.Filter(x_greater_than_2, ["x"])
         self.assertTrue(np.array_equal(fil1.AsNumpy()["x"], np.array([3, 4])))
 
+
     def test_filter_overload1_c(self):
         """
         Test to verify the first overload (1.c) of filter
@@ -88,7 +52,7 @@ class PyFilter(unittest.TestCase):
         fil1 = rdf.Filter(x_greater_than_2)
         self.assertTrue(np.array_equal(fil1.AsNumpy()["x"], np.array([3, 4])))
 
-    # CPP Overload 3: Filter(callable, name)
+
     def test_filter_overload3(self):
         """
         Test to verify the third overload of filter
@@ -102,6 +66,7 @@ class PyFilter(unittest.TestCase):
         fil1 = rdf.Filter(x_greater_than_2, "x is greater than 2")
         self.assertTrue(np.array_equal(fil1.AsNumpy()["x"], np.array([3, 4])))
 
+
     def test_capture_from_scope(self):
         rdf = ROOT.RDataFrame(5).Define("x", "(double) rdfentry_")
         y = 2
@@ -112,18 +77,6 @@ class PyFilter(unittest.TestCase):
         fil1 = rdf.Filter(x_greater_than_y, "x is greater than 2")
         self.assertTrue(np.array_equal(fil1.AsNumpy()["x"], np.array([3, 4])))
 
-    def test_numba_declare_extra_args(self):
-        """
-        Test a callable decorated with ROOT.Numba.Declare with extra_args.
-        """
-        rdf = ROOT.RDataFrame(5).Define("x", "(double) rdfentry_")
-
-        @ROOT.Numba.Declare(["double", "double"], "bool")
-        def x_greater_than_y(x, y):
-            return x > y
-
-        fil1 = rdf.Filter(x_greater_than_y, ["x"], extra_args={"y": 2})
-        self.assertTrue(np.array_equal(fil1.AsNumpy()["x"], np.array([3, 4])))
 
     def test_cpp_functor(self):
         """
@@ -146,6 +99,7 @@ class PyFilter(unittest.TestCase):
 
         self.assertEqual(c, 1)
 
+
     def test_std_function(self):
         """
         Test that an std::function can be passed as a callable argument of a
@@ -163,6 +117,7 @@ class PyFilter(unittest.TestCase):
 
         self.assertEqual(c, 1)
 
+
     def test_cpp_free_function(self):
         """
         Test that a C++ free function can be passed as a callable argument of a
@@ -179,6 +134,7 @@ class PyFilter(unittest.TestCase):
         c = rdf.Filter(ROOT.myfun, ["rdfentry_"]).Count().GetValue()
 
         self.assertEqual(c, 1)
+
 
     def test_cpp_free_function_overload(self):
         """
@@ -198,6 +154,7 @@ class PyFilter(unittest.TestCase):
 
         self.assertEqual(c, 1)
 
+
     def test_cpp_free_function_template(self):
         """
         Test that a C++ free function template can be passed as a callable argument of a
@@ -215,7 +172,6 @@ class PyFilter(unittest.TestCase):
         c = rdf2.Define("x", "(int) rdfentry_").Filter(ROOT.myfun_t[int], ["x"]).Count().GetValue()
 
         self.assertEqual(c, 1)
-
 
 if __name__ == "__main__":
     unittest.main()

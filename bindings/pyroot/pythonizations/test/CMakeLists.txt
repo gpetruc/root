@@ -113,7 +113,10 @@ endif()
 if (dataframe)
     # Test wrapping Python callables for use in C++ using numba
     ROOT_ADD_PYUNITTEST(pyroot_numbadeclare numbadeclare.py PYTHON_DEPS numba)
-    ROOT_ADD_PYUNITTEST(pyroot_rdf_filter_pyz rdf_filter_pyz.py PYTHON_DEPS numba)
+    # The C++ callables and Python callables not based on numba are tested
+    # separately, so that they can run even when numba is not available
+    ROOT_ADD_PYUNITTEST(pyroot_rdf_filter_pyz rdf_filter_pyz.py)
+    ROOT_ADD_PYUNITTEST(pyroot_rdf_filter_numba_pyz rdf_filter_numba_pyz.py PYTHON_DEPS numba)
     ROOT_ADD_PYUNITTEST(pyroot_rdf_define_pyz rdf_define_pyz.py PYTHON_DEPS numba)
     # std::string_view in CPyCppyy
     ROOT_ADD_PYUNITTEST(pyroot_string_view string_view.py)

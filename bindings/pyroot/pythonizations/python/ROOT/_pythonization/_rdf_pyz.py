@@ -250,10 +250,17 @@ def _resolve_overload_based_on_cols(func, rdf, cols):
         template_args = ""
 
     col_types = get_column_types(rdf, cols)
-    signature = ", ".join(col_types) if cols else ""
     if template_args:
-        return func.__overload__(signature, template_args)
+        # Two-string form: instantiate the template with template_args, then
+        # select the overload with the column types (matched through the C++
+        # type system, so typedefs and pass-by-reference spellings are handled).
+        return func.__overload__(", ".join(col_types), template_args)
     else:
+        # A tuple of argument type names: the overload is selected by the
+        # bindings' type-aware matching (typedefs, references, qualifiers and
+        # implicit conversions are taken into account), like an actual call
+        # with arguments of those types would.
+        signature = tuple(col_types) if cols else ""
         return func.__overload__(signature)
 
 

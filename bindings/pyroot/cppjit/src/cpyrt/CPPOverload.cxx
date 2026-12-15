@@ -1084,6 +1084,8 @@ PyObject* cpyrt::CPPOverload::FindOverload(PyObject* args_tuple,
   Py_ssize_t min_score = INT_MAX;
   bool found = false;
   size_t best_method = 0, method_index = 0;
+  // All the methods achieving the best score, to detect ambiguity
+  std::vector<size_t> best_methods;
 
   for (auto& meth : methods) {
     if (0 <= want_const) {
@@ -1098,6 +1100,9 @@ PyObject* cpyrt::CPPOverload::FindOverload(PyObject* args_tuple,
       found = true;
       min_score = score;
       best_method = method_index;
+      best_methods.assign(1, method_index);
+    } else if (found && score == min_score) {
+      best_methods.push_back(method_index);
     }
 
     method_index++;
@@ -1121,6 +1126,46 @@ PyObject* cpyrt::CPPOverload::FindOverload(PyObject* args_tuple,
     PyErr_Format(PyExc_LookupError, "signature with arguments \"%s\" not found",
                  sigargs.c_str());
     return (PyObject*)nullptr;
+  }
+
+  // A C++ compiler rejects a call that matches several overloads equally well
+  // ("call of overloaded ... is ambiguous"): do the same instead of silently
+  // picking one, which would disagree with an equivalent jitted call.
+  if (best_methods.size() > 1) {
+    // The same method can appear more than once in the overload set: only
+    // distinct prototypes make the call ambiguous.
+    std::vector<size_t> distinct;
+    for (auto i : best_methods) {
+      bool dup = false;
+      for (auto j : distinct) {
+        PyObject* proto1 = methods[i]->GetPrototype(false);
+        PyObject* proto2 = methods[j]->GetPrototype(false);
+        dup = proto1 && proto2 && PyUnicode_Compare(proto1, proto2) == 0;
+        Py_XDECREF(proto1);
+        Py_XDECREF(proto2);
+        if (dup)
+          break;
+      }
+      if (!dup)
+        distinct.push_back(i);
+    }
+    if (distinct.size() > 1) {
+      std::string candidates;
+      for (auto i : distinct) {
+        PyObject* proto = methods[i]->GetPrototype();
+        if (!candidates.empty())
+          candidates += ", ";
+        if (proto) {
+          candidates += PyUnicode_AsUTF8(proto);
+          Py_DECREF(proto);
+        }
+      }
+      PyErr_Format(PyExc_LookupError,
+                   "ambiguous overload \"%s\" for the requested argument "
+                   "types: candidates are %s",
+                   fMethodInfo->fName.c_str(), candidates.c_str());
+      return (PyObject*)nullptr;
+    }
   }
 
   CPPOverload* newmeth = mp_new(nullptr, nullptr, nullptr);

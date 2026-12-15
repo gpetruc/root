@@ -726,6 +726,10 @@ int cpyrt::CPPMethod::GetArgMatchScore(PyObject* args_tuple) {
   if (req_args > n)
     return INT_MAX;
 
+  // More arguments than this overload accepts: no match
+  if (n > (Py_ssize_t)interop::GetMethodNumArgs(fMethod))
+    return INT_MAX;
+
   size_t score = 0;
   for (int i = 0; i < n; i++) {
     PyObject* pItem = PyTuple_GetItem(args_tuple, i);

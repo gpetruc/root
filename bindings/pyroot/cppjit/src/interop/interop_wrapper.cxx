@@ -1672,38 +1672,88 @@ std::string interop::GetMethodArgDefault(TCppMethod_t method,
   return Cpp::GetFunctionArgDefault(method, iarg);
 }
 
+// The score convention used by cpyrt::CPPMethod::GetArgMatchScore /
+// cpyrt::CPPOverload::FindOverload: values below 10 mean "match", the lower the
+// better; >= 10 means "no match". The relative order of the matches follows the
+// C++ conversion ranks (identity beats promotion beats conversion), so that
+// equally good matches can be detected and reported as ambiguous.
+static constexpr size_t kArgTypeIdentity = 0;
+static constexpr size_t kArgTypePromotion = 3;
+static constexpr size_t kArgTypeConversion = 5;
+static constexpr size_t kArgTypeNoMatch = 10;
+
+// For the purpose of calling a function a value of type T can be passed to a
+// parameter of type T, T&, const T& or const T equally well, so type comparisons
+// ignore references and top-level const-ness (and the const of a pointee).
+static interop::TCppType_t StripRefConstQual(interop::TCppType_t type) {
+  if (Cpp::IsReferenceType(type))
+    type = Cpp::GetNonReferenceType(type);
+  if (Cpp::IsPointerType(type))
+    type = Cpp::GetPointerType(
+        Cpp::RemoveTypeQualifier(Cpp::GetPointeeType(type), Cpp::QualKind::Const));
+  return Cpp::RemoveTypeQualifier(type, Cpp::QualKind::Const);
+}
+
+// Compare the type of argument 'iarg' of 'method' with the requested type
+// 'req_type' and return how well they match: 0 for an exact match, growing
+// values for weaker matches (reference/const differences, typedef sugar,
+// enum/integer, derived-to-base, builtin conversions) and kArgTypeNoMatch if a
+// value of the requested type cannot be passed to that parameter at all.
+// This backs the by-type overload selection of __overload__ with a tuple of
+// argument type names, which must agree with what an actual call would pick.
 interop::TCppIndex_t
-interop::CompareMethodArgType(TCppMethod_t /*method*/, TCppIndex_t /*iarg*/,
-                              const std::string& /*req_type*/) {
-  // if (method) {
-  //     TFunction* f = m2f(method);
-  //     TMethodArg* arg = (TMethodArg
-  //     *)f->GetListOfMethodArgs()->At((int)iarg); void *argqtp =
-  //     gInterpreter->TypeInfo_QualTypePtr(arg->GetTypeInfo());
+interop::CompareMethodArgType(TCppMethod_t method, TCppIndex_t iarg,
+                              const std::string& req_type) {
+  if (!method)
+    return kArgTypeNoMatch;
 
-  //     TypeInfo_t *reqti = gInterpreter->TypeInfo_Factory(req_type.c_str());
-  //     void *reqqtp = gInterpreter->TypeInfo_QualTypePtr(reqti);
+  std::lock_guard<RInterOpMutex> Lock(InterOpMutex);
 
-  //     if (ArgSimilarityScore(argqtp, reqqtp) < 10) {
-  //         return ArgSimilarityScore(argqtp, reqqtp);
-  //     }
-  //     else { // Match using underlying types
-  //         if(gInterpreter->IsPointerType(argqtp))
-  //             argqtp =
-  //             gInterpreter->TypeInfo_QualTypePtr(gInterpreter->GetPointerType(argqtp));
+  if (iarg >= Cpp::GetFunctionNumArgs(method))
+    return kArgTypeNoMatch;
 
-  //         // Handles reference types and strips qualifiers
-  //         TypeInfo_t *arg_ul = gInterpreter->GetNonReferenceType(argqtp);
-  //         TypeInfo_t *req_ul = gInterpreter->GetNonReferenceType(reqqtp);
-  //         argqtp =
-  //         gInterpreter->TypeInfo_QualTypePtr(gInterpreter->GetUnqualifiedType(gInterpreter->TypeInfo_QualTypePtr(arg_ul)));
-  //         reqqtp =
-  //         gInterpreter->TypeInfo_QualTypePtr(gInterpreter->GetUnqualifiedType(gInterpreter->TypeInfo_QualTypePtr(req_ul)));
+  TCppType_t reqqtp = GetType(req_type, /*enable_slow_lookup=*/true);
+  if (!reqqtp)
+    return kArgTypeNoMatch; // not a type the interpreter knows: cannot match
 
-  //         return ArgSimilarityScore(argqtp, reqqtp);
-  //     }
-  // }
-  return 0; // Method is not valid
+  TCppType_t argqtp = Cpp::GetFunctionArgType(method, iarg);
+
+  // Stripped of references and const, a value of type T can be passed to T, T&,
+  // const T& and const T parameters equally well: those are all identity
+  // conversions for the purpose of selecting a callable.
+  TCppType_t argstripped = StripRefConstQual(argqtp);
+  TCppType_t reqstripped = StripRefConstQual(reqqtp);
+
+  // Identity: the same type modulo typedefs and template aliases (Float_t is
+  // float, RVecF is RVec<float>)
+  TCppType_t argcanon = Cpp::GetCanonicalType(argstripped);
+  TCppType_t reqcanon = Cpp::GetCanonicalType(reqstripped);
+  if (Cpp::IsSameType(argcanon, reqcanon))
+    return kArgTypeIdentity;
+
+  // Promotion: an enum converts to/from its underlying integer type
+  if (Cpp::IsSameType(Cpp::GetCanonicalType(ResolveType(argstripped)),
+                      Cpp::GetCanonicalType(ResolveType(reqstripped))))
+    return kArgTypePromotion;
+
+  // Conversion: a Derived binds to a Base parameter (slicing to the base)
+  if (Cpp::IsRecordType(reqcanon) && Cpp::IsRecordType(argcanon)) {
+    if (Cpp::IsTypeDerivedFrom(reqcanon, argcanon))
+      return kArgTypeConversion;
+    return kArgTypeNoMatch;
+  }
+
+  // Conversion: builtin types convert to each other (a float column can be
+  // passed to f(double) or f(int)); conversions between same-kind builtin
+  // types are promotions in C++ (int -> long, float -> double)
+  if (Cpp::IsBuiltin(argcanon) && Cpp::IsBuiltin(reqcanon)) {
+    bool same_kind =
+        (Cpp::IsIntegerType(argcanon) && Cpp::IsIntegerType(reqcanon)) ||
+        (Cpp::IsFloatingType(argcanon) && Cpp::IsFloatingType(reqcanon));
+    return same_kind ? kArgTypePromotion : kArgTypeConversion;
+  }
+
+  return kArgTypeNoMatch;
 }
 
 std::string interop::GetMethodSignature(TCppMethod_t method,

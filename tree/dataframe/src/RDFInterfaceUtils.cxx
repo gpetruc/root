@@ -1017,6 +1017,45 @@ std::optional<RNumericLiteral> ParseNumericLiteral(std::string_view expression)
    return result;
 }
 
+/// If the expression is of the form colName[<integer literal|identifier>], return its parts.
+std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression)
+{
+   auto isIdentChar = [](char c, bool first) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (!first && c >= '0' && c <= '9');
+   };
+   const auto trim = [](std::string_view s) {
+      const auto b = s.find_first_not_of(" \t\n\r");
+      if (b == std::string_view::npos)
+         return std::string_view{};
+      return s.substr(b, s.find_last_not_of(" \t\n\r") - b + 1);
+   };
+   const std::string_view s = trim(expression);
+   const auto lb = s.find('[');
+   if (s.empty() || lb == std::string_view::npos || s.back() != ']' || s.find('[', lb + 1) != std::string_view::npos)
+      return std::nullopt;
+
+   RRvecAccess access;
+   access.vecCol = trim(s.substr(0, lb));
+   const std::string idx(trim(s.substr(lb + 1, s.size() - lb - 2)));
+   if (access.vecCol.empty() || idx.empty())
+      return std::nullopt;
+   for (size_t i = 0; i < access.vecCol.size(); ++i)
+      if (!isIdentChar(access.vecCol[i], i == 0))
+         return std::nullopt;
+
+   if (const auto literal = ParseNumericLiteral(idx); literal && literal->isInt) {
+      access.idxIsLiteral = true;
+      access.idxValue = literal->i;
+      access.idx = idx;
+      return access;
+   }
+   for (size_t i = 0; i < idx.size(); ++i)
+      if (!isIdentChar(idx[i], i == 0))
+         return std::nullopt;
+   access.idx = idx;
+   return access;
+}
+
 void CheckForDuplicateSnapshotColumns(const ColumnNames_t &cols)
 {
    std::unordered_set<std::string> uniqueCols;

@@ -58,6 +58,7 @@
 #include <initializer_list>
 #include <iterator> // std::back_insterter
 #include <limits>
+#include <ROOT/RVec.hxx>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -599,6 +600,50 @@ public:
             const double value = literal->d;
             return Define(name, [value]() -> double { return value; }, {});
          }
+      }
+
+      // Optimization: book an indexing expression on an RVec column with a compiled Define doing
+      // the same indexing rather than jitting it: col[idx] with col an RVec of int/float/double and
+      // idx an integer literal, an integer column or an RVec<int> column.
+      if (const auto access = RDFInternal::ParseRVecAccess(expression)) {
+         const std::type_info *vecId = nullptr, *idxId = nullptr;
+         try {
+            vecId = &RDFInternal::TypeName2TypeID(GetColumnType(access->vecCol));
+            if (!access->idxIsLiteral)
+               idxId = &RDFInternal::TypeName2TypeID(GetColumnType(access->idx));
+         } catch (const std::exception &) {
+            // unknown columns or types: fall back to jitting, which raises the proper error if any
+         }
+         // book a compiled Define performing the very same indexing operation
+         auto bookTyped = [&](auto xTag) -> std::optional<RInterface<Proxied>> {
+            using X = typename decltype(xTag)::type;
+            if (access->idxIsLiteral) {
+               if (access->idxValue < std::numeric_limits<int>::min() ||
+                   access->idxValue > std::numeric_limits<int>::max())
+                  return std::nullopt;
+               const int idx = static_cast<int>(access->idxValue);
+               return Define(name, [idx](const ROOT::VecOps::RVec<X> &v) -> X { return v[idx]; }, {access->vecCol});
+            }
+            if (idxId != nullptr && *idxId == typeid(int))
+               return Define(name, [](const ROOT::VecOps::RVec<X> &v, const int &i) -> X { return v[i]; },
+                             {access->vecCol, access->idx});
+            if (idxId != nullptr && *idxId == typeid(ROOT::VecOps::RVec<int>))
+               return Define(
+                  name, [](const ROOT::VecOps::RVec<X> &v, const ROOT::VecOps::RVec<int> &m) -> ROOT::VecOps::RVec<X> {
+                     return v[m];
+                  },
+                  {access->vecCol, access->idx});
+            return std::nullopt;
+         };
+         std::optional<RInterface<Proxied>> typed;
+         if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<float>))
+            typed = bookTyped(RDFInternal::RTypeTag<float>{});
+         else if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<double>))
+            typed = bookTyped(RDFInternal::RTypeTag<double>{});
+         else if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<int>))
+            typed = bookTyped(RDFInternal::RTypeTag<int>{});
+         if (typed.has_value())
+            return *typed;
       }
 
       auto jittedDefine = RDFInternal::BookDefineJit(name, expression, *fLoopManager, GetDataSource(), fColRegister);

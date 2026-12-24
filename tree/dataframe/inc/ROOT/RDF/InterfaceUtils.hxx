@@ -519,6 +519,26 @@ struct RNumericLiteral {
 /// Return std::nullopt for anything else.
 std::optional<RNumericLiteral> ParseNumericLiteral(std::string_view expression);
 
+/// Tag to carry a type as a function argument, for dispatch on runtime type information.
+template <typename T>
+struct RTypeTag {
+   using type = T;
+};
+
+/// An indexing expression of the form vecCol[idx] split into its parts: idx is either an integer
+/// literal (in which case idxIsLiteral is true and idxValue holds its value) or the name of
+/// another column.
+struct RRvecAccess {
+   std::string vecCol;
+   std::string idx;
+   long long idxValue = 0;
+   bool idxIsLiteral = false;
+};
+
+/// If the expression is of the form colName[<integer literal|identifier>] with no other
+/// characters, return its parts. Return std::nullopt otherwise.
+std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression);
+
 template <typename T>
 void AddDSColumnsHelper(const std::string &colName, RLoopManager &lm, RDataSource &ds, RColumnRegister &colRegister)
 {

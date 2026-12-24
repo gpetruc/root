@@ -2203,6 +2203,29 @@ public:
          throw std::invalid_argument(msg);
       }
 
+      // Optimization: if this is a 1-dimensional histogram of a single column whose type is known
+      // here, book the compiled action directly rather than jitting one.
+      if constexpr (std::is_same_v<ColumnType, RDFDetail::RInferredType> && sizeof...(ColumnTypes) == 0) {
+         if (columnList.size() == 1) {
+            const std::type_info *colId = nullptr;
+            try {
+               colId = &RDFInternal::TypeName2TypeID(GetColumnType(columnList.front()));
+            } catch (const std::exception &) {
+               // unknown column type: fall back to jitting, which raises the proper error if any
+            }
+            if (colId != nullptr) {
+               if (*colId == typeid(float))
+                  return Hist<float>(h, columnList);
+               if (*colId == typeid(double))
+                  return Hist<double>(h, columnList);
+               if (*colId == typeid(int))
+                  return Hist<int>(h, columnList);
+               if (*colId == typeid(ROOT::VecOps::RVec<float>))
+                  return Hist<ROOT::VecOps::RVec<float>>(h, columnList);
+            }
+         }
+      }
+
       return CreateAction<RDFInternal::ActionTags::Hist, ColumnType, ColumnTypes...>(columnList, h, h, fProxiedPtr,
                                                                                      columnList.size());
    }
@@ -2326,6 +2349,39 @@ public:
       // Add the weight column to the list of argument columns to pass it through the infrastructure.
       ColumnNames_t columnListWithWeights(columnList);
       columnListWithWeights.push_back(std::string(wName));
+
+      // Optimization: if this is a 1-dimensional histogram of a single column and the types of the
+      // column and of the weight are known here, book the compiled action directly rather than
+      // jitting one.
+      if constexpr (std::is_same_v<ColumnType, RDFDetail::RInferredType> && sizeof...(ColumnTypes) == 0) {
+         if (columnList.size() == 1) {
+            const std::type_info *colId = nullptr, *wId = nullptr;
+            try {
+               colId = &RDFInternal::TypeName2TypeID(GetColumnType(columnList.front()));
+               wId = &RDFInternal::TypeName2TypeID(GetColumnType(wName));
+            } catch (const std::exception &) {
+               // unknown column types: fall back to jitting, which raises the proper error if any
+            }
+            const bool xKnown =
+               colId != nullptr && (*colId == typeid(float) || *colId == typeid(double) || *colId == typeid(int) ||
+                                   *colId == typeid(ROOT::VecOps::RVec<float>));
+            if (xKnown && wId != nullptr && (*wId == typeid(float) || *wId == typeid(double))) {
+               auto bookTyped = [&](auto wTag) -> RResultPtr<ROOT::Experimental::RHist<BinContentType>> {
+                  using W = typename decltype(wTag)::type;
+                  if (*colId == typeid(float))
+                     return Hist<float, W>(h, columnList, wName);
+                  if (*colId == typeid(double))
+                     return Hist<double, W>(h, columnList, wName);
+                  if (*colId == typeid(int))
+                     return Hist<int, W>(h, columnList, wName);
+                  return Hist<ROOT::VecOps::RVec<float>, W>(h, columnList, wName);
+               };
+               if (*wId == typeid(float))
+                  return bookTyped(RDFInternal::RTypeTag<float>{});
+               return bookTyped(RDFInternal::RTypeTag<double>{});
+            }
+         }
+      }
 
       return CreateAction<RDFInternal::ActionTags::HistWithWeight, ColumnType, ColumnTypes...>(
          columnListWithWeights, h, h, fProxiedPtr, columnListWithWeights.size());

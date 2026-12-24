@@ -48,6 +48,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdlib>  // for size_t
 #include <iterator> // for back_insert_iterator
 #include <map>
@@ -951,6 +952,69 @@ std::vector<std::string> GetValidatedArgTypes(const ColumnNames_t &colNames, con
    colTypes.reserve(colNames.size());
    std::transform(colNames.begin(), colNames.end(), std::back_inserter(colTypes), toCheckedArgType);
    return colTypes;
+}
+
+/// If the expression is a plain numeric literal (e.g. "4", "-1", "0.5", "1e-3"), return its value.
+/// The kind follows the C++ literal rules: only digits give an integer, a '.' and/or an exponent give
+/// a floating-point value.
+std::optional<RNumericLiteral> ParseNumericLiteral(std::string_view expression)
+{
+   auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+   auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+   const auto n = expression.size();
+   size_t i = 0;
+   while (i < n && isSpace(expression[i]))
+      ++i;
+   const auto begin = i;
+   if (i < n && (expression[i] == '+' || expression[i] == '-'))
+      ++i;
+   size_t nDigits = 0;
+   while (i < n && isDigit(expression[i])) {
+      ++i;
+      ++nDigits;
+   }
+   bool isFloat = false;
+   if (i < n && expression[i] == '.') {
+      isFloat = true;
+      ++i;
+      while (i < n && isDigit(expression[i])) {
+         ++i;
+         ++nDigits;
+      }
+   }
+   if (nDigits == 0)
+      return std::nullopt;
+   if (i < n && (expression[i] == 'e' || expression[i] == 'E')) {
+      isFloat = true;
+      ++i;
+      if (i < n && (expression[i] == '+' || expression[i] == '-'))
+         ++i;
+      size_t nExpDigits = 0;
+      while (i < n && isDigit(expression[i])) {
+         ++i;
+         ++nExpDigits;
+      }
+      if (nExpDigits == 0)
+         return std::nullopt;
+   }
+   const auto end = i;
+   while (i < n && isSpace(expression[i]))
+      ++i;
+   if (i != n)
+      return std::nullopt;
+
+   RNumericLiteral result;
+   const std::string lit(expression.substr(begin, end - begin));
+   if (isFloat) {
+      result.d = std::strtod(lit.c_str(), nullptr);
+   } else {
+      errno = 0;
+      result.i = std::strtoll(lit.c_str(), nullptr, 10);
+      if (errno == ERANGE)
+         return std::nullopt;
+      result.isInt = true;
+   }
+   return result;
 }
 
 void CheckForDuplicateSnapshotColumns(const ColumnNames_t &cols)

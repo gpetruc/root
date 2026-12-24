@@ -587,6 +587,20 @@ public:
       RDFInternal::CheckForRedefinition(where, name, fColRegister,
                                         GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
 
+      // Optimization: book a plain numeric literal expression with a compiled Define capturing the
+      // value rather than jitting it (the column type is the type of the C++ literal: int or double).
+      if (const auto literal = RDFInternal::ParseNumericLiteral(expression)) {
+         if (literal->isInt) {
+            if (literal->i >= std::numeric_limits<int>::min() && literal->i <= std::numeric_limits<int>::max()) {
+               const int value = static_cast<int>(literal->i);
+               return Define(name, [value]() -> int { return value; }, {});
+            }
+         } else {
+            const double value = literal->d;
+            return Define(name, [value]() -> double { return value; }, {});
+         }
+      }
+
       auto jittedDefine = RDFInternal::BookDefineJit(name, expression, *fLoopManager, GetDataSource(), fColRegister);
 
       RDFInternal::RColumnRegister newCols(fColRegister);

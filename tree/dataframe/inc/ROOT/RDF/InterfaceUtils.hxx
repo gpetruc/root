@@ -27,6 +27,7 @@
 #include <ROOT/RDF/RJittedFilter.hxx>
 #include <ROOT/RDF/RJittedVariation.hxx>
 #include <ROOT/RDF/RLoopManager.hxx>
+#include <optional>
 #include <string_view>
 #include <ROOT/RDF/RVariation.hxx>
 #include <ROOT/TypeTraits.hxx>
@@ -504,6 +505,19 @@ ColumnNames_t GetValidatedColumnNames(RLoopManager &lm, const unsigned int nColu
 std::vector<std::string> GetValidatedArgTypes(const ColumnNames_t &colNames, const RColumnRegister &colRegister,
                                               TTree *tree, RDataSource *ds, const std::string &context,
                                               bool vector2RVec);
+
+/// A numeric literal parsed from a Define expression: an integer (isInt) or a floating-point value.
+struct RNumericLiteral {
+   bool isInt = false;
+   long long i = 0;
+   double d = 0.0;
+};
+
+/// If the expression is a plain numeric literal (e.g. "4", "-1", "0.5", "1e-3", possibly surrounded
+/// by spaces and with no other characters), return its value. The kind follows the C++ literal
+/// rules: only digits give an integer, a '.' and/or an exponent give a floating-point value.
+/// Return std::nullopt for anything else.
+std::optional<RNumericLiteral> ParseNumericLiteral(std::string_view expression);
 
 template <typename T>
 void AddDSColumnsHelper(const std::string &colName, RLoopManager &lm, RDataSource &ds, RColumnRegister &colRegister)

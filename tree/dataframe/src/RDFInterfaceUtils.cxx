@@ -341,7 +341,9 @@ std::string DeclareFunction(const std::string &expr, const ColumnNames_t &vars, 
 {
    R__LOCKGUARD(gROOTMutex);
 
+   auto t0 = std::chrono::high_resolution_clock::now();
    const auto funcCode = BuildFunctionString(expr, vars, varTypes, isSingleColumn, varyColType);
+   auto t1 = std::chrono::high_resolution_clock::now();
    auto &exprMap = GetJittedExprs();
    const auto exprIt = exprMap.find(funcCode);
    if (exprIt != exprMap.end()) {
@@ -358,6 +360,10 @@ std::string DeclareFunction(const std::string &expr, const ColumnNames_t &vars, 
                           "_ret_t = typename ROOT::TypeTraits::CallableTraits<decltype(" + funcBaseName +
                           ")>::ret_type;\n}";
    ROOT::Internal::RDF::InterpreterDeclare(toDeclare);
+   auto t2 = std::chrono::high_resolution_clock::now();
+   double buildTime = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / 1000.0;
+   double jitTime = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count() / 1000.0;
+   R__LOG_DEBUG(10, ROOT::Detail::RDF::RDFLogChannel()) << "RDataFrame: Jit: build time " << buildTime << " ms, jitted time " << jitTime << " ms for " << funcBaseName << ":  \n" << funcCode << "\n";
 
    // InterpreterDeclare could throw. If it doesn't, mark the function as already jitted
    exprMap.insert({funcCode, funcFullName});

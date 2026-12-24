@@ -432,7 +432,7 @@ std::string GetLeafTypeName(TLeaf *leaf, const std::string &colName)
 ///   - "leafname", as long as TTree::GetLeaf resolves it
 ///   - "b1.b2...leafname", as long as TTree::GetLeaf("b1.b2....", "leafname") resolves it
 /// - TBranchElements, as long as TTree::GetBranch resolves their names
-std::string GetBranchOrLeafTypeName(TTree &t, const std::string &colName)
+static std::string GetBranchOrLeafTypeNameImpl(TTree &t, const std::string &colName)
 {
    // look for TLeaf either with GetLeaf(colName) or with GetLeaf(branchName, leafName) (splitting on last dot)
    auto *leaf = t.GetLeaf(colName.c_str());
@@ -483,6 +483,20 @@ std::string GetBranchOrLeafTypeName(TTree &t, const std::string &colName)
 
    // we could not find a branch or a leaf called colName
    return std::string();
+}
+
+/// Instrumented wrapper of GetBranchOrLeafTypeNameImpl: logs the lookup cost, which is linear in
+/// the number of leaves of the tree (TTree::GetLeaf/GetBranch name searches).
+std::string GetBranchOrLeafTypeName(TTree &t, const std::string &colName)
+{
+   auto t0 = std::chrono::high_resolution_clock::now();
+   auto ret = GetBranchOrLeafTypeNameImpl(t, colName);
+   auto t1 = std::chrono::high_resolution_clock::now();
+   R__LOG_DEBUG(10, ROOT::Detail::RDF::RDFLogChannel())
+      << "GetBranchOrLeafTypeName: '" << colName << "' (" << t.GetListOfLeaves()->GetEntries()
+      << " leaves, found " << (ret.empty() ? "nothing" : ret) << ") in "
+      << std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / 1000.0 << " ms";
+   return ret;
 }
 
 /// Return a string containing the type of the given branch. Works both with real TTree branches and with temporary

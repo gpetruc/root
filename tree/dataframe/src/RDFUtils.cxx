@@ -16,6 +16,7 @@
 #include "ROOT/RDF/RSampleInfo.hxx"
 #include "ROOT/RDF/Utils.hxx"
 #include "ROOT/RLogger.hxx"
+#include "ROOT/RVec.hxx"
 #include "RtypesCore.h"
 #include "TBranch.h"
 #include "TBranchElement.h"
@@ -28,6 +29,8 @@
 #include "TROOT.h" // IsImplicitMTEnabled, GetThreadPoolSize
 #include "TTree.h"
 
+#include <cctype>
+#include <chrono>
 #include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp> // nlohmann::json::parse
@@ -90,6 +93,99 @@ unsigned int &NThreadPerTH3()
    static unsigned int nThread = 1;
    return nThread;
 }
+
+namespace {
+/// Return the type_info of ROOT::VecOps::RVec<T> (or of RVec<RVec<T>> if nested) for a fixed set of
+/// common inner types, at compile time: no TClass lookup nor interpreter round-trip is needed.
+/// Returns nullptr for anything else (e.g. RVec of user-defined types, deeper nestings).
+template <typename T>
+const std::type_info &RVecTypeInfo()
+{
+   return typeid(ROOT::VecOps::RVec<T>);
+}
+template <typename T>
+const std::type_info &RVecRVecTypeInfo()
+{
+   return typeid(ROOT::VecOps::RVec<ROOT::VecOps::RVec<T>>);
+}
+
+const std::type_info *LookupRVecBaseTypeInfo(const std::string &base, bool nested)
+{
+#define RVEC_BASETYPE_MATCH(t) \
+   if (base == #t)              \
+      return nested ? &RVecRVecTypeInfo<t>() : &RVecTypeInfo<t>()
+   RVEC_BASETYPE_MATCH(float);
+   RVEC_BASETYPE_MATCH(double);
+   RVEC_BASETYPE_MATCH(int);
+   RVEC_BASETYPE_MATCH(bool);
+   RVEC_BASETYPE_MATCH(short);
+   RVEC_BASETYPE_MATCH(unsigned short);
+   RVEC_BASETYPE_MATCH(unsigned char);
+   RVEC_BASETYPE_MATCH(long long);
+   RVEC_BASETYPE_MATCH(unsigned long long);
+#undef RVEC_BASETYPE_MATCH
+   return nullptr;
+}
+
+std::string TrimTypeName(std::string s)
+{
+   while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+      s.erase(0, 1);
+   while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+      s.pop_back();
+   return s;
+}
+
+/// Map a typedef spelling to the canonical fundamental type name (e.g. Float_t -> float), so that
+/// RVec<Float_t> and RVec<float> resolve to the same type_info.
+std::string CanonicalTypeName(const std::string &name)
+{
+   const static std::unordered_map<std::string, std::string> aliases{{"Float_t", "float"},
+                                                                    {"Double_t", "double"},
+                                                                    {"Int_t", "int"},
+                                                                    {"UInt_t", "unsigned int"},
+                                                                    {"Short_t", "short"},
+                                                                    {"UShort_t", "unsigned short"},
+                                                                    {"UChar_t", "unsigned char"},
+                                                                    {"Char_t", "char"},
+                                                                    {"Bool_t", "bool"},
+                                                                    {"Long64_t", "long long"},
+                                                                    {"ULong64_t", "unsigned long long"},
+                                                                    {"Long_t", "long"},
+                                                                    {"ULong_t", "unsigned long"}};
+   if (auto it = aliases.find(name); it != aliases.end())
+      return it->second;
+   return name;
+}
+
+/// If name is a ROOT::VecOps::RVec instantiation over one of the common inner types (possibly
+/// nested one level deep), return its type_info without any TClass or interpreter round-trip.
+const std::type_info *LookupRVecTypeInfo(const std::string &name)
+{
+   auto stripPrefix = [](const std::string &s, const char *p) -> std::string {
+      const std::string prefix(p);
+      return s.compare(0, prefix.size(), prefix) == 0 ? s.substr(prefix.size()) : std::string();
+   };
+   std::string inner = stripPrefix(name, "ROOT::VecOps::RVec<");
+   if (inner.empty())
+      inner = stripPrefix(name, "RVec<");
+   inner = TrimTypeName(inner);
+   if (inner.empty() || inner.back() != '>')
+      return nullptr;
+   inner = TrimTypeName(inner.substr(0, inner.size() - 1));
+   // one level of nesting: RVec<RVec<T>>
+   std::string inner2 = stripPrefix(inner, "ROOT::VecOps::RVec<");
+   if (inner2.empty())
+      inner2 = stripPrefix(inner, "RVec<");
+   if (!inner2.empty()) {
+      inner2 = TrimTypeName(inner2);
+      if (inner2.empty() || inner2.back() != '>')
+         return nullptr;
+      return LookupRVecBaseTypeInfo(CanonicalTypeName(TrimTypeName(inner2.substr(0, inner2.size() - 1))), true);
+   }
+   return LookupRVecBaseTypeInfo(CanonicalTypeName(inner), false);
+}
+} // namespace
 
 /// Return the type_info associated to a name. If the association fails, an
 /// exception is thrown.
@@ -181,26 +277,71 @@ const std::type_info &TypeName2TypeID(const std::string &name)
       {"Float_t", typeid(float)},
       {"Double_t", typeid(double)}};
 
-   if (auto it = typeName2TypeIDMap.find(name); it != typeName2TypeIDMap.end())
-      return it->second.get();
+   auto tStart = std::chrono::high_resolution_clock::now();
+   auto elapsedMs = [&tStart]() {
+      return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - tStart)
+             .count() /
+             1000.0;
+   };
 
-   if (auto c = TClass::GetClass(name.c_str()); c && c->GetTypeInfo()) {
-      return *c->GetTypeInfo();
+   // This function is called once per column of every jitted Define/Filter/Vary booking, and the
+   // same handful of type names recurs tens of thousands of times, while the fallbacks below
+   // (TClass lookup and especially the interpreter round-trip) are expensive: cache the results.
+   static std::unordered_map<std::string, const std::type_info *> sCache;
+   static std::mutex sCacheMutex;
+   {
+      std::lock_guard<std::mutex> guard(sCacheMutex);
+      if (auto it = sCache.find(name); it != sCache.end()) {
+         R__LOG_DEBUG(10, ROOT::Detail::RDF::RDFLogChannel())
+            << "TypeName2TypeID: '" << name << "' resolved via cache in " << elapsedMs() << " ms";
+         return *it->second;
+      }
    }
 
-   // When the type_info cannot be retrieved with TClass, it might be that the interpreter still knows about it. This
-   // happens for example when a class has been declared to the interpreter in the same program where this
-   // RDataFrame is running, but has no dictionary. We attempt to retrieve the type_info via the interpreter before
-   // giving up.
-   std::unique_ptr<TInterpreterValue> v = gInterpreter->MakeInterpreterValue();
-   if (gInterpreter->Evaluate(("typeid(" + name + ')').c_str(), *v)) {
-      auto *typeIdAsVoidPtr = v->GetAsPointer();
-      const std::type_info *ti = reinterpret_cast<const std::type_info *>(typeIdAsVoidPtr);
-      if (ti)
-         return *ti;
+   // Resolution order: fundamental types (static map), common ROOT::VecOps::RVec instantiations
+   // (compile-time), TClass (dictionaries), interpreter. The result is looked up without holding
+   // sCacheMutex, to avoid deadlocks with the locks TClass/cling take internally (concurrent
+   // lookups of the same name might do the work twice, which is harmless).
+   const std::type_info *result = nullptr;
+   const char *via = nullptr;
+   if (auto it = typeName2TypeIDMap.find(name); it != typeName2TypeIDMap.end()) {
+      result = &it->second.get();
+      via = "map";
+   } else if (auto *rvecType = LookupRVecTypeInfo(name); rvecType != nullptr) {
+      result = rvecType;
+      via = "rvec";
+   } else if (auto c = TClass::GetClass(name.c_str()); c && c->GetTypeInfo()) {
+      result = c->GetTypeInfo();
+      via = "TClass";
+   } else {
+      // When the type_info cannot be retrieved with TClass, it might be that the interpreter still knows about it. This
+      // happens for example when a class has been declared to the interpreter in the same program where this
+      // RDataFrame is running, but has no dictionary. We attempt to retrieve the type_info via the interpreter before
+      // giving up.
+      std::unique_ptr<TInterpreterValue> v = gInterpreter->MakeInterpreterValue();
+      if (gInterpreter->Evaluate(("typeid(" + name + ')').c_str(), *v)) {
+         auto *typeIdAsVoidPtr = v->GetAsPointer();
+         const std::type_info *ti = reinterpret_cast<const std::type_info *>(typeIdAsVoidPtr);
+         if (ti) {
+            result = ti;
+            via = "cling";
+         }
+      }
    }
 
-   throw std::runtime_error("Cannot extract type_info of type " + name + ".");
+   if (result == nullptr) {
+      R__LOG_DEBUG(10, ROOT::Detail::RDF::RDFLogChannel())
+         << "TypeName2TypeID: '" << name << "' FAILED after " << elapsedMs() << " ms";
+      throw std::runtime_error("Cannot extract type_info of type " + name + ".");
+   }
+
+   R__LOG_DEBUG(10, ROOT::Detail::RDF::RDFLogChannel())
+      << "TypeName2TypeID: '" << name << "' resolved via " << via << " in " << elapsedMs() << " ms";
+   {
+      std::lock_guard<std::mutex> guard(sCacheMutex);
+      sCache.emplace(name, result);
+   }
+   return *result;
 }
 
 /// Returns the name of a type starting from its type_info

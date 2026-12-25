@@ -1,10 +1,12 @@
 #include <sstream>
+#include <chrono>
 
 #include <ROOT/RTTreeDS.hxx>
 #include <ROOT/RDataFrame.hxx>
 #include <ROOT/RDF/RLoopManager.hxx> // GetBranchNames
 #include <ROOT/RDF/RTreeColumnReader.hxx>
 #include <ROOT/RDF/Utils.hxx> // GetBranchOrLeafTypeName
+#include "ROOT/RLogger.hxx"
 
 #include <TBranchObject.h>
 #include <TClassEdit.h>
@@ -550,9 +552,41 @@ bool ROOT::Internal::RDF::RTTreeDS::SetEntry(unsigned int, ULong64_t entry)
    return ValidRead(fTreeReader->GetEntryStatus());
 }
 
+bool ROOT::Internal::RDF::RTTreeDS::HasColumn(std::string_view colName) const
+{
+   auto t0 = std::chrono::high_resolution_clock::now();
+   const bool found = std::find(fBranchNamesWithDuplicates.begin(), fBranchNamesWithDuplicates.end(), colName) !=
+                      fBranchNamesWithDuplicates.end();
+   auto t1 = std::chrono::high_resolution_clock::now();
+   R__LOG_DEBUG(10, ROOT::Detail::RDF::RDFLogChannel())
+      << "RTTreeDS::HasColumn: '" << colName << "' (" << fBranchNamesWithDuplicates.size() << " branches, found "
+      << (found ? "yes" : "no") << ") in "
+      << std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / 1000.0 << " ms";
+   return found;
+}
+
+/// Memoized lookup of the TTree type name of a column: the underlying GetBranchOrLeafTypeName
+/// name search is linear in the number of leaves of the tree, and the same columns are queried
+/// repeatedly while booking a computation graph.
+std::string ROOT::Internal::RDF::RTTreeDS::GetCachedTypeName(const std::string &colName) const
+{
+   {
+      std::lock_guard<std::mutex> guard(fTypeNameCacheMutex);
+      if (auto it = fTypeNameCache.find(colName); it != fTypeNameCache.end())
+         return it->second;
+   }
+   // resolve without holding the lock (a concurrent lookup might do the work twice, which is harmless)
+   auto typeName = ROOT::Internal::RDF::GetBranchOrLeafTypeName(*fTree, colName);
+   {
+      std::lock_guard<std::mutex> guard(fTypeNameCacheMutex);
+      fTypeNameCache.emplace(colName, typeName);
+   }
+   return typeName;
+}
+
 std::string ROOT::Internal::RDF::RTTreeDS::GetTypeNameWithOpts(std::string_view colName, bool vector2RVec) const
 {
-   auto colTypeName = ROOT::Internal::RDF::GetBranchOrLeafTypeName(*fTree, std::string(colName));
+   auto colTypeName = GetCachedTypeName(std::string(colName));
    if (vector2RVec && TClassEdit::IsSTLCont(colTypeName) == ROOT::ESTLType::kSTLvector) {
       std::vector<std::string> split;
       int dummy;
@@ -565,7 +599,7 @@ std::string ROOT::Internal::RDF::RTTreeDS::GetTypeNameWithOpts(std::string_view 
 
 std::string ROOT::Internal::RDF::RTTreeDS::GetTypeName(std::string_view colName) const
 {
-   auto colTypeName = ROOT::Internal::RDF::GetBranchOrLeafTypeName(*fTree, std::string(colName));
+   auto colTypeName = GetCachedTypeName(std::string(colName));
    if (TClassEdit::IsSTLCont(colTypeName) == ROOT::ESTLType::kSTLvector) {
       std::vector<std::string> split;
       int dummy;

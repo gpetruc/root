@@ -18,7 +18,9 @@
 #include "ROOT/RDataSource.hxx"
 
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <stdexcept>
 #include <string_view>
@@ -65,6 +67,14 @@ class RTTreeDS final : public ROOT::RDF::RDataSource {
 
    std::shared_ptr<TTree> fTree;
 
+   /// Cache of column name -> TTree type name: the underlying TTree leaf/branch name lookups are
+   /// linear in the number of leaves, and the same column names are queried repeatedly at booking.
+   mutable std::mutex fTypeNameCacheMutex;
+   mutable std::unordered_map<std::string, std::string> fTypeNameCache;
+
+   /// Type name of a column from the TTree metadata, memoized in fTypeNameCache
+   std::string GetCachedTypeName(const std::string &colName) const;
+
    std::unique_ptr<TTreeReader> fTreeReader;
 
    std::vector<std::unique_ptr<TChain>> fFriends;
@@ -106,11 +116,7 @@ public:
 
    const std::vector<std::string> &GetColumnNames() const final { return fBranchNamesWithDuplicates; }
 
-   bool HasColumn(std::string_view colName) const final
-   {
-      return std::find(fBranchNamesWithDuplicates.begin(), fBranchNamesWithDuplicates.end(), colName) !=
-             fBranchNamesWithDuplicates.end();
-   }
+   bool HasColumn(std::string_view colName) const final;
 
    std::string GetTypeName(std::string_view colName) const final;
 

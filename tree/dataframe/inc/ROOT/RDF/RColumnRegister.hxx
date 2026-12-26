@@ -91,6 +91,14 @@ class RColumnRegister {
 
    RVariationsWithReaders *FindVariationAndReaders(const std::string &colName, const std::string &variationName);
 
+   /// Return the name that `alias` maps to in a single step, or `alias` itself if it is not an alias.
+   /// Does not resolve `#var` size-column aliases and does not follow alias chains.
+   std::string_view GetAliasTarget(std::string_view alias) const;
+
+   /// Expand `#var` to `R_rdf_sizeof_var` (the #%var columns are implicitly-defined aliases), otherwise return the
+   /// input name.
+   std::string_view ResolveSizeOfAlias(std::string_view name) const;
+
 public:
    explicit RColumnRegister(ROOT::Detail::RDF::RLoopManager *lm);
 
@@ -111,7 +119,26 @@ public:
    bool IsAlias(std::string_view name) const;
    bool IsDefine(std::string_view name) const;
 
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Return the name of the column that should be read to get the value of `alias`.
+   ///
+   /// Alias chains are followed, but the traversal stops at names that "own" their value and therefore are not
+   /// transparent renames: Define'd columns and aliases that carry systematic variations (which behave like
+   /// Define(aliasName, aliasedColumn) + Vary(aliasName, ...) from that node of the computation graph on).
+   /// Returns the input in case it's not an alias.
+   /// Expands `#%var` to `R_rdf_sizeof_var` (the #%var columns are implicitly-defined aliases).
    std::string_view ResolveAlias(std::string_view alias) const;
+
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Return the name of the data source column or Define that `alias` ultimately refers to.
+   ///
+   /// Like ResolveAlias, but alias chains are followed completely, ignoring any Define or systematic variations
+   /// attached to intermediate names. This is the flavour of alias resolution to use when only the *type* of the
+   /// column is needed (e.g. the type of an alias is the type of the column it ultimately points to, even if the
+   /// alias carries systematic variations).
+   /// Returns the input in case it's not an alias.
+   /// Expands `#%var` to `R_rdf_sizeof_var` (the #%var columns are implicitly-defined aliases).
+   std::string_view ResolveAliasFully(std::string_view alias) const;
 
    void AddVariation(std::shared_ptr<RVariationBase> variation);
 

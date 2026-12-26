@@ -69,9 +69,11 @@ GetColumnReaders(unsigned int slot, TTreeReader *treeReader, TypeList<ColTypes..
 
    int i = -1;
 
-   std::array<RDFDetail::RColumnReaderBase *, sizeof...(ColTypes)> ret{
-      (++i, GetColumnReader(slot, colRegister.GetReader(slot, colNames[i], variationName, typeid(ColTypes)), lm,
-                            treeReader, colNames[i], typeid(ColTypes)))...};
+   std::array<RDFDetail::RColumnReaderBase *, sizeof...(ColTypes)> ret{(++i,
+      GetColumnReader(slot, colRegister.GetReader(slot, colNames[i], variationName, typeid(ColTypes)), lm, treeReader,
+                      // if the column is an alias and has no Define/Variation of its own, the value is read from the
+                      // data source column it ultimately points to
+                      colRegister.ResolveAliasFully(colNames[i]), typeid(ColTypes)))...};
    return ret;
 }
 

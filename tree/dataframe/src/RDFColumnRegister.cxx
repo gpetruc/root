@@ -71,6 +71,19 @@ bool RColumnRegister::IsDefineOrAlias(std::string_view name) const
 void RColumnRegister::AddDefine(std::shared_ptr<RDFDetail::RDefineBase> define)
 {
    const auto colIt = fLoopManager->GetColumnNamesCache().Insert(define->GetName());
+
+   // A Redefine can shadow an alias of the same name (see RInterface::Redefine): from this node of the computation
+   // graph on, the name refers to the new Define and is no longer an alias. This preserves the invariant that in any
+   // given node a name is either an alias or a Define, never both. Define/DefinePerSample/DefaultValueFor reject
+   // collisions with existing aliases upstream, so the alias entry can only be dropped on Redefine code paths.
+   std::shared_ptr<AliasesMap_t> newAliases;
+   if (IsAlias(*colIt)) {
+      newAliases = std::make_shared<AliasesMap_t>(*fAliases);
+      newAliases->erase(std::remove_if(newAliases->begin(), newAliases->end(),
+                                       [&colIt](const AliasesMap_t::value_type &kv) { return kv.first == *colIt; }),
+                        newAliases->end());
+   }
+
    auto insertion_defs = fLoopManager->GetUniqueDefinesWithReaders().insert(
       {*colIt, std::make_unique<ROOT::Internal::RDF::RDefinesWithReaders>(define, fLoopManager->GetNSlots(),
                                                                           fLoopManager->GetColumnNamesCache())});
@@ -89,6 +102,9 @@ void RColumnRegister::AddDefine(std::shared_ptr<RDFDetail::RDefineBase> define)
       newDefines->push_back({colAndDefIt->first, colAndDefIt->second.get()});
    }
    fDefines = std::move(newDefines);
+   // If a Redefine shadowed an alias, commit the alias map without the shadowed entry
+   if (newAliases)
+      fAliases = std::move(newAliases);
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -152,6 +168,13 @@ std::vector<std::string> RColumnRegister::GetVariationDeps(const std::vector<std
                                    [&col](const DefinesMap_t::value_type &kv) { return kv.first == col; });
       if (defineIt != fDefines->end()) {
          for (const auto &v : defineIt->second->GetDefine().GetVariations())
+            variationNames.insert(v);
+      }
+
+      // Aliases behave like Define(aliasName, aliasedColumn): they also depend on the systematic variations of the
+      // column they resolve to (which might be another alias, e.g. one carrying its own variations)
+      if (IsAlias(col)) {
+         for (const auto &v : GetVariationDeps({std::string(GetAliasTarget(col))}))
             variationNames.insert(v);
       }
    }
@@ -230,27 +253,66 @@ bool RColumnRegister::IsDefine(std::string_view name) const
 }
 
 ////////////////////////////////////////////////////////////////////////////
-/// \brief Return the actual column name that the alias resolves to.
-/// Drills through multiple levels of aliasing if needed.
-/// Returns the input in case it's not an alias.
-/// Expands `#%var` to `R_rdf_sizeof_var` (the #%var columns are implicitly-defined aliases).
-std::string_view RColumnRegister::ResolveAlias(std::string_view alias) const
+/// \brief Return the name that `alias` maps to in a single step, or `alias` itself if it is not an alias.
+/// Does not resolve `#var` size-column aliases and does not follow alias chains.
+std::string_view RColumnRegister::GetAliasTarget(std::string_view alias) const
 {
-
-   // #var is an alias for R_rdf_sizeof_var
-   if (alias.size() > 1 && alias[0] == '#') {
-      std::string sizeof_colname{"R_rdf_sizeof_"};
-      sizeof_colname.append(alias.substr(1));
-      auto colIt = fLoopManager->GetColumnNamesCache().Insert(sizeof_colname);
-      return *colIt;
-   }
-
    if (auto it = std::find_if(fAliases->begin(), fAliases->end(),
                               [&alias](const AliasesMap_t::value_type &kv) { return kv.first == alias; });
        it != fAliases->end())
       return it->second;
 
-   return alias; // not an alias, i.e. already resolved
+   return alias; // not an alias
+}
+
+std::string_view RColumnRegister::ResolveSizeOfAlias(std::string_view name) const
+{
+   // #var is an alias for R_rdf_sizeof_var
+   if (name.size() > 1 && name[0] == '#') {
+      std::string sizeof_colname{"R_rdf_sizeof_"};
+      sizeof_colname.append(name.substr(1));
+      auto colIt = fLoopManager->GetColumnNamesCache().Insert(sizeof_colname);
+      return *colIt;
+   }
+
+   return name;
+}
+
+////////////////////////////////////////////////////////////////////////////
+/// \brief Return the name of the column that should be read to get the value of `alias`.
+///
+/// Alias chains are followed, but the traversal stops at names that "own" their value and therefore are not
+/// transparent renames: Define'd columns and aliases that carry systematic variations (which behave like
+/// Define(aliasName, aliasedColumn) + Vary(aliasName, ...) from that node of the computation graph on).
+/// Returns the input in case it's not an alias.
+/// Expands `#%var` to `R_rdf_sizeof_var` (the #%var columns are implicitly-defined aliases).
+std::string_view RColumnRegister::ResolveAlias(std::string_view alias) const
+{
+   alias = ResolveSizeOfAlias(alias);
+
+   while (IsAlias(alias) && GetVariationsFor(std::string(alias)).empty())
+      alias = GetAliasTarget(alias);
+
+   return alias;
+}
+
+////////////////////////////////////////////////////////////////////////////
+/// \brief Return the name of the data source column or Define that `alias` ultimately refers to.
+///
+/// Like ResolveAlias, but alias chains are followed completely, ignoring any Define or systematic variations
+/// attached to intermediate names. This is the flavour of alias resolution to use when only the *type* of the
+/// column is needed (e.g. the type of an alias is the type of the column it ultimately points to, even if the
+/// alias carries systematic variations).
+/// Returns the input in case it's not an alias.
+/// Expands `#%var` to `R_rdf_sizeof_var` (the #%var columns are implicitly-defined aliases).
+std::string_view RColumnRegister::ResolveAliasFully(std::string_view alias) const
+{
+   alias = ResolveSizeOfAlias(alias);
+
+   while (IsAlias(alias))
+      alias = GetAliasTarget(alias);
+
+   return alias;
 }
 
 /// Return a RDefineReader or a RVariationReader, or nullptr if not available.
@@ -278,6 +340,12 @@ RDFDetail::RColumnReaderBase *RColumnRegister::GetReader(unsigned int slot, cons
       return &it->second->GetReader(slot, variationName);
    }
 
+   // otherwise, if the name is an alias, the value is that of the column it points to (the target can itself be an
+   // alias, e.g. one carrying systematic variations: we recurse one step at a time so that variations registered
+   // under intermediate alias names are found)
+   if (IsAlias(colName))
+      return GetReader(slot, std::string(GetAliasTarget(colName)), variationName, requestedType);
+
    return nullptr;
 }
 
@@ -299,6 +367,10 @@ RColumnRegister::GetReaderUnchecked(unsigned int slot, const std::string &colNam
        it != fDefines->end()) {
       return &it->second->GetReader(slot, variationName);
    }
+
+   // otherwise, if the name is an alias, the value is that of the column it points to (see GetReader)
+   if (IsAlias(colName))
+      return GetReaderUnchecked(slot, std::string(GetAliasTarget(colName)), variationName);
 
    return nullptr;
 }

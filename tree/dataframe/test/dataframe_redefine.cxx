@@ -1,5 +1,7 @@
 #include <ROOT/RDataFrame.hxx>
+#include <ROOT/RDF/RSampleInfo.hxx>
 #include <ROOT/RTrivialDS.hxx>
+#include <ROOT/RVec.hxx>
 #include <TTree.h>
 
 #include <gtest/gtest.h>
@@ -45,8 +47,68 @@ TEST(Redefine, DataSourceColumn)
 
 TEST(Redefine, Alias)
 {
-   auto df = ROOT::RDataFrame(1).Alias("x", "rdfentry_");
-   EXPECT_THROW(df.Redefine("x", [] { return 42; }), std::runtime_error);
+   // Redefining an alias shadows it with a definition of the same name from that node on
+   auto df = ROOT::RDataFrame(10).Define("x", [] { return 1; }).Alias("pt", "x");
+
+   auto dfTyped = df.Redefine("pt", [] { return 42.; });
+   EXPECT_EQ(*dfTyped.Max<double>("pt"), 42.);        // the new definition is used
+   EXPECT_EQ(*dfTyped.Max<int>("x"), 1);              // the aliased column is untouched
+   EXPECT_EQ(*df.Max<int>("pt"), 1);                  // upstream nodes still see the alias
+   EXPECT_EQ(dfTyped.GetColumnType("pt"), "double"); // the name now has the type of the Redefine
+
+   // jitted Redefine of an alias
+   auto dfJitted = df.Redefine("pt", "42.");
+   EXPECT_EQ(*dfJitted.Max<double>("pt"), 42.);
+
+   // the old value of the column, i.e. the value of the aliased column, can be used as input
+   auto dfOldTyped = df.Redefine("pt", [](int oldPt) { return oldPt + 41.; }, {"pt"});
+   EXPECT_EQ(*dfOldTyped.Max<double>("pt"), 42.);
+   auto dfOldJitted = df.Redefine("pt", "pt + 41.");
+   EXPECT_EQ(*dfOldJitted.Max<double>("pt"), 42.);
+}
+
+TEST(Redefine, AliasChain)
+{
+   auto df = ROOT::RDataFrame(10).Define("x", [] { return 1; }).Alias("y", "x").Alias("z", "y");
+   auto df2 = df.Redefine("z", "x * 42");
+   EXPECT_EQ(*df2.Max<int>("z"), 42);
+
+   // aliases registered after the Redefine point to the new definition
+   EXPECT_EQ(*df2.Alias("w", "z").Max<int>("w"), 42);
+
+   // a further Redefine can use the previous Redefine as the old value
+   EXPECT_EQ(*df2.Redefine("z", "z + 1").Max<int>("z"), 43);
+}
+
+TEST(Redefine, AliasPerSample)
+{
+   auto df = ROOT::RDataFrame(10).Define("x", [] { return 1; }).Alias("pt", "x");
+   auto df2 = df.RedefinePerSample("pt", [](unsigned int, const ROOT::RDF::RSampleInfo &) { return 42; });
+   EXPECT_EQ(*df2.Max<int>("pt"), 42);
+   EXPECT_EQ(*df.Max<int>("pt"), 1);
+}
+
+TEST(Redefine, AliasOfVariedColumn)
+{
+   // Redefine is not supported on columns that depend on systematic variations, aliases included
+   auto vary = [] { return ROOT::RVecI{-1, 2}; };
+   auto df = ROOT::RDataFrame(10).Define("x", [] { return 1; }).Alias("pt", "x");
+
+   // the aliased column carries variations
+   auto dfVariedTarget = df.Vary("x", vary, {}, {"down", "up"});
+   EXPECT_THROW(dfVariedTarget.Redefine("pt", [] { return 42; }), std::runtime_error);
+
+   // the alias itself carries variations
+   auto dfVariedAlias = df.Vary("pt", vary, {}, {"down", "up"});
+   EXPECT_THROW(dfVariedAlias.Redefine("pt", [] { return 42; }), std::runtime_error);
+   EXPECT_THROW(dfVariedAlias.Redefine("pt", "42"), std::runtime_error);
+}
+
+TEST(Redefine, InternalAlias)
+{
+   // the internal aliases (e.g. tdfentry_) are bookkeeping of the computation graph and cannot be redefined
+   auto df = ROOT::RDataFrame(10);
+   EXPECT_THROW(df.Redefine("tdfentry_", [] { return 0UL; }), std::runtime_error);
 }
 
 TEST(Redefine, Twice)

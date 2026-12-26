@@ -27,9 +27,12 @@ std::vector<ROOT::Detail::RDF::RColumnReaderBase *> ROOT::Internal::RDF::GetUnty
    auto nCols = colNames.size();
    readers.reserve(nCols);
    for (decltype(nCols) i{}; i < nCols; i++) {
+      // If the column is an alias and has no Define/Variation of its own, the value is read from the data source
+      // column it ultimately points to.
+      const auto resolvedColName = colRegister.ResolveAliasFully(colNames[i]);
       readers.push_back(
          ROOT::Internal::RDF::GetColumnReader(slot, colRegister.GetReaderUnchecked(slot, colNames[i], variationName),
-                                              lm, treeReader, colNames[i], *colTypeIDs[i]));
+                                              lm, treeReader, resolvedColName, *colTypeIDs[i]));
    }
 
    return readers;

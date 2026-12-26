@@ -350,27 +350,54 @@ TEST(RDFVary, ResultMapIteration)
    EXPECT_EQ(values, expected_values);
 }
 
-TEST(RDFVary, VaryAnAlias)
+TEST_P(RDFVary, VaryAnAlias)
 {
-   // it's forbidden to explicitly vary an alias
-   auto df = ROOT::RDataFrame(10).Define("x", [] { return 42; }).Alias("y", "x");
+   // An alias can be Varied: it behaves like a Define of the same name that returns the aliased column,
+   // without creating a new node
+   auto df = ROOT::RDataFrame(10).Define("x", [] { return 1; }).Alias("y", "x");
 
-   EXPECT_THROW(
-      try {
-         df.Vary(
-            {"x", "y"},
-            [] {
-               return ROOT::RVec<ROOT::RVecI>{{0}, {0}};
-            },
-            {}, 1, "xyvariation");
-      } catch (const std::runtime_error &err) {
-         const auto msg = "RDataFrame::Vary: cannot redefine or vary column \"y\". An alias with that name, pointing "
-                          "to column \"x\", already exists. Aliases cannot be Redefined or Varied.";
-         EXPECT_STREQ(err.what(), msg);
-         throw;
-      },
+   // Vary the alias itself: only "y" is affected, "x" is untouched
+   auto dfY = df.Vary("y", SimpleVariation, {}, {"down", "up"}, "ysyst");
+   auto sumsY = VariationsFor(dfY.Sum<int>("y"));
+   EXPECT_EQ(sumsY["nominal"], 10);
+   EXPECT_EQ(sumsY["ysyst:down"], -10);
+   EXPECT_EQ(sumsY["ysyst:up"], 20);
+   auto sumsX = VariationsFor(dfY.Sum<int>("x"));
+   EXPECT_EQ(sumsX.GetKeys(), std::vector<std::string>{"nominal"});
+}
 
-      std::runtime_error);
+TEST_P(RDFVary, VaryAnAliasMatchesDefine)
+{
+   // A Varied alias behaves exactly like a Varied Define of the same name returning the aliased column
+   auto base = ROOT::RDataFrame(10).Define("x", [] { return 1; });
+
+   auto viaAlias = VariationsFor(base.Alias("y", "x")
+                                   .Vary("y", SimpleVariation, {}, {"down", "up"}, "ysyst")
+                                   .Sum<int>("y"));
+   auto viaDefine = VariationsFor(base.Define("y", [](int v) { return v; }, {"x"})
+                                    .Vary("y", SimpleVariation, {}, {"down", "up"}, "ysyst")
+                                    .Sum<int>("y"));
+
+   EXPECT_EQ(viaAlias.GetKeys(), viaDefine.GetKeys());
+   for (const auto &key : viaAlias.GetKeys())
+      EXPECT_EQ(viaAlias[key], viaDefine[key]) << "mismatch in variation " << key;
+}
+
+TEST_P(RDFVary, VaryAliasedColumn)
+{
+   // variations of the aliased column propagate through the alias
+   auto df = ROOT::RDataFrame(10).Define("x", [] { return 1; }).Alias("y", "x").Vary("x", SimpleVariation, {}, 2);
+
+   auto sums = VariationsFor(df.Sum<int>("y"));
+   EXPECT_EQ(sums["nominal"], 10);
+   EXPECT_EQ(sums["x:0"], -10);
+   EXPECT_EQ(sums["x:1"], 20);
+
+   // ...including for a Define that takes the alias as input
+   auto sums2 = VariationsFor(df.Define("z", [](int v) { return v; }, {"y"}).Sum<int>("z"));
+   EXPECT_EQ(sums2["nominal"], 10);
+   EXPECT_EQ(sums2["x:0"], -10);
+   EXPECT_EQ(sums2["x:1"], 20);
 }
 
 TEST_P(RDFVary, VaryDefinePerSample)

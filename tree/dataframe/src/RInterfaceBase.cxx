@@ -137,7 +137,9 @@ ROOT::RDF::ColumnNames_t ROOT::RDF::RInterfaceBase::GetDatasetTopLevelFieldNames
 ///
 std::string ROOT::RDF::RInterfaceBase::GetColumnType(std::string_view column)
 {
-   const auto col = fColRegister.ResolveAlias(column);
+   // Use the full alias resolution: the type of an alias is the type of the column it ultimately points to, even if
+   // the alias carries systematic variations (in which case ResolveAlias would stop at the alias name)
+   const auto col = fColRegister.ResolveAliasFully(column);
 
    RDFDetail::RDefineBase *define = fColRegister.GetDefine(col);
 

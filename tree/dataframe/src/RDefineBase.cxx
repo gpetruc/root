@@ -31,8 +31,12 @@ RDefineBase::RDefineBase(std::string_view name, std::string_view type, const RDF
    const auto nColumns = fColumnNames.size();
    for (auto i = 0u; i < nColumns; ++i) {
       fIsDefine[i] = fColRegister.IsDefineOrAlias(fColumnNames[i]);
+      // Note: an alias has no Define of its own (the value comes from the column it points to, see
+      // RColumnRegister::GetReader): there is nothing to vary here, variations of the aliased column are picked up
+      // automatically when reading the value.
       if (fVariation != "nominal" && fIsDefine[i])
-         fColRegister.GetDefine(fColumnNames[i])->MakeVariations({fVariation});
+         if (auto *inputDefine = fColRegister.GetDefine(fColumnNames[i]); inputDefine)
+            inputDefine->MakeVariations({fVariation});
    }
 }
 

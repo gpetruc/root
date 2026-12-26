@@ -110,10 +110,10 @@ public:
          AppendVariedPrevNodes();
 
          for (auto i = 0u; i < nColumns; ++i) {
-            if (fIsDefine[i]) {
-               auto define = colRegister.GetDefine(columns[i]);
+            // Note: an alias has no Define of its own, its variations (if any) are registered under the alias name
+            // and picked up automatically when reading the value (see RColumnRegister::GetReader)
+            if (auto *define = colRegister.GetDefine(columns[i]))
                define->MakeVariations(GetVariations());
-            }
          }
       }
    }

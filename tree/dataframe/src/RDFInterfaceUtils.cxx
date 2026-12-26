@@ -534,24 +534,26 @@ void CheckForRedefinition(const std::string &where, std::string_view definedColV
 }
 
 /// Throw if column `definedColView` is _not_ already there.
+///
+/// Aliases can be Redefined and Varied: from the node returned by those operations on, the alias name behaves like
+/// a Define of the same name (the alias entry is shadowed / dropped). Only DefaultValueFor rejects them: it only
+/// makes sense for original columns of the input data source.
 void CheckForDefinition(const std::string &where, std::string_view definedColView, const RColumnRegister &colRegister,
                         const ColumnNames_t &dataSourceColumns)
 {
    std::string error{};
 
-   if (colRegister.IsAlias(definedColView)) {
-      error = "An alias with that name, pointing to column \"" + std::string(colRegister.ResolveAlias(definedColView)) +
-              "\", already exists. Aliases cannot be Redefined or Varied.";
-   }
+   // Redefine/Vary of an alias shadow the alias from that node on, but the internal aliases (tdfentry_, tdfslot_)
+   // are bookkeeping of the computation graph and must keep pointing to their columns.
+   if (colRegister.IsAlias(definedColView) && IsInternalColumn(definedColView))
+      error = "This is an internal column of the computation graph and cannot be Redefined or Varied.";
 
-   if (error.empty()) {
-      const bool isAlreadyDefined = colRegister.IsDefineOrAlias(definedColView);
-      const bool isADSColumn =
-         std::find(dataSourceColumns.begin(), dataSourceColumns.end(), definedColView) != dataSourceColumns.end();
+   const bool isAlreadyDefined = colRegister.IsDefineOrAlias(definedColView);
+   const bool isADSColumn =
+      std::find(dataSourceColumns.begin(), dataSourceColumns.end(), definedColView) != dataSourceColumns.end();
 
-      if (!isAlreadyDefined && !isADSColumn)
-         error = "No column with that name was found in the dataset. Use Define to create a new column.";
-   }
+   if (!isAlreadyDefined && !isADSColumn)
+      error = "No column with that name was found in the dataset. Use Define to create a new column.";
 
    if (!error.empty()) {
       if (where == "DefaultValueFor")
@@ -937,8 +939,11 @@ std::vector<std::string> GetValidatedArgTypes(const ColumnNames_t &colNames, con
                                               bool vector2RVec)
 {
    auto toCheckedArgType = [&](const std::string &c) {
-      RDFDetail::RDefineBase *define = colRegister.GetDefine(c);
-      const auto colType = ColumnName2ColumnTypeName(c, tree, ds, define, vector2RVec);
+      // `c` can be an alias (e.g. an alias with systematic variations is not resolved at booking time): the type of
+      // an alias is the type of the column it ultimately points to
+      const auto resolvedColName = colRegister.ResolveAliasFully(c);
+      RDFDetail::RDefineBase *define = colRegister.GetDefine(resolvedColName);
+      const auto colType = ColumnName2ColumnTypeName(std::string(resolvedColName), tree, ds, define, vector2RVec);
       if (colType.rfind("CLING_UNKNOWN_TYPE", 0) == 0) { // the interpreter does not know this type
          const auto msg =
             "The type of custom column \"" + c + "\" (" + colType.substr(19) +

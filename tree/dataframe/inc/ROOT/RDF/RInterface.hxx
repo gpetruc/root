@@ -159,8 +159,10 @@ class RInterface : public RInterfaceBase {
       colTypeIDs.reserve(nColumns);
       for (decltype(nColumns) i{}; i < nColumns; i++) {
          const auto &colName = validColumnNames[i];
+         const auto resolvedColName = fColRegister.ResolveAliasFully(colName);
          const auto colTypeName = ROOT::Internal::RDF::ColumnName2ColumnTypeName(
-            colName, /*tree*/ nullptr, GetDataSource(), fColRegister.GetDefine(colName), /*vector2RVec*/ true);
+            std::string(resolvedColName), /*tree*/ nullptr, GetDataSource(), fColRegister.GetDefine(resolvedColName),
+            /*vector2RVec*/ true);
          const std::type_info *colTypeID = &ROOT::Internal::RDF::TypeName2TypeID(colTypeName);
          colTypeIDs.push_back(colTypeID);
       }
@@ -725,7 +727,9 @@ public:
    /// The old value of the column can be used as an input for the expression.
    /// An exception is thrown in case the column to re-define does not already exist.
    ///
-   /// Aliases cannot be overridden. See the corresponding Define() overload for more information.
+   /// If the name is an alias, from this node of the computation graph on the alias is shadowed by the new
+   /// definition: the name behaves like a Define'd column of the same name and the aliased column is left untouched.
+   /// See the corresponding Define() overload for more information.
    RInterface<Proxied> Redefine(std::string_view name, std::string_view expression)
    {
       constexpr auto where = "Redefine";
@@ -756,6 +760,9 @@ public:
    /// modify the values of the column, but in case any entry is missing, it
    /// will provide the default value to downstream nodes instead.
    ///
+   /// This operation is only supported for original columns of the input dataset:
+   /// an exception is thrown if the column name is a Define'd column or an alias.
+   ///
    /// Use cases include:
    /// * When processing multiple files, one or more of them is missing a column
    /// * In horizontal joining with entry matching, a certain dataset has no
@@ -782,6 +789,18 @@ public:
    {
       constexpr auto where{"DefaultValueFor"};
       RDFInternal::CheckForNoVariations(where, column, fColRegister);
+      // DefaultValueFor only makes sense for original columns of the input data source, not for Define'd columns or
+      // aliases (which are just other names for existing columns).
+      if (fColRegister.IsAlias(column))
+         throw std::runtime_error(std::string("RDataFrame::DefaultValueFor: cannot provide default values for column \"") +
+                                 std::string(column) + "\": it is an alias for column \"" +
+                                 std::string(fColRegister.ResolveAliasFully(column)) +
+                                 "\". DefaultValueFor is only supported for columns of the input dataset.");
+      if (fColRegister.IsDefine(column))
+         throw std::runtime_error(std::string("RDataFrame::DefaultValueFor: cannot provide default values for column \"") +
+                                 std::string(column) +
+                                 "\": it is a Define'd column. DefaultValueFor is only supported for columns of the "
+                                 "input dataset.");
       // For now disable this functionality in case of an empty data source and
       // the column name was not defined previously.
       if (ROOT::Internal::RDF::GetDataSourceLabel(*this) == "EmptyDS")
@@ -1371,6 +1390,11 @@ public:
    /// \return the first node of the computation graph for which the alias is available.
    ///
    /// Aliasing an alias is supported.
+   ///
+   /// An alias behaves like a Define(name, columnName) that does not create a new node: it can subsequently be
+   /// Redefine'd or Varied just like a Define'd column, and from that node of the computation graph on the name
+   /// behaves like the corresponding Define'd column (e.g. Redefine("alias", ...) shadows the alias with a new
+   /// definition and leaves the aliased column untouched).
    ///
    /// ### Example usage:
    /// ~~~{.cpp}
@@ -3626,8 +3650,10 @@ public:
          colTypeIDs.reserve(nColumns);
          for (decltype(nColumns) i{}; i < nColumns; i++) {
             const auto &colName = validColumnNames[i];
+            const auto resolvedColName = fColRegister.ResolveAliasFully(colName);
             const auto colTypeName = ROOT::Internal::RDF::ColumnName2ColumnTypeName(
-               colName, /*tree*/ nullptr, GetDataSource(), fColRegister.GetDefine(colName), options.fVector2RVec);
+               std::string(resolvedColName), /*tree*/ nullptr, GetDataSource(), fColRegister.GetDefine(resolvedColName),
+               options.fVector2RVec);
             const std::type_info *colTypeID = retrieveTypeID(colName, colTypeName, /*isRNTuple*/ true);
             colTypeIDs.push_back(colTypeID);
          }
@@ -3664,8 +3690,10 @@ public:
          colTypeIDs.reserve(nColumns);
          for (decltype(nColumns) i{}; i < nColumns; i++) {
             const auto &colName = validColumnNames[i];
+            const auto resolvedColName = fColRegister.ResolveAliasFully(colName);
             const auto colTypeName = ROOT::Internal::RDF::ColumnName2ColumnTypeName(
-               colName, /*tree*/ nullptr, GetDataSource(), fColRegister.GetDefine(colName), options.fVector2RVec);
+               std::string(resolvedColName), /*tree*/ nullptr, GetDataSource(), fColRegister.GetDefine(resolvedColName),
+               options.fVector2RVec);
             const std::type_info *colTypeID = retrieveTypeID(colName, colTypeName);
             colTypeIDs.push_back(colTypeID);
          }

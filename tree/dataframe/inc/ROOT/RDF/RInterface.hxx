@@ -658,6 +658,56 @@ public:
       return newInterface;
    }
 
+   // clang-format off
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Define a new column with the values returned by a C++ function.
+   /// \param[in] name The name of the defined column.
+   /// \param[in] funcName The name of a C++ function that produces the defined value.
+   /// \param[in] columns Names of the columns/branches passed as arguments to the function, in order.
+   /// \return the first node of the computation graph for which the new quantity is defined.
+   ///
+   /// The function must be known to the interpreter, e.g. declared in an included header or via
+   /// gInterpreter->Declare. It is called with the values of the given columns as arguments, in order:
+   /// ~~~{.cpp}
+   /// double myCalc(float pt, float eta);
+   /// auto df2 = df.Define("z", myCalc, {"pt", "eta"});   // compiled function
+   /// auto df3 = df.Define("z", "myCalc", {"pt", "eta"}); // equivalent, by name
+   /// auto df4 = df.Define("z", "myCalc(pt, eta)");       // equivalent, as an expression
+   /// ~~~
+   /// The last two forms are functionally identical. This overload exists because, when the function
+   /// name is given directly, RDataFrame can book the Define without just-in-time compiling a
+   /// wrapper expression: the function signature is resolved from interpreter metadata and the
+   /// residual jitted code is shared by all defined columns that call functions with the same
+   /// signature. The values produced are exactly the ones of the expression form (argument
+   /// conversions included). When the fast path is not applicable, e.g. for function templates
+   /// called with explicit template arguments or functions with default arguments called with
+   /// fewer columns than parameters, this overload transparently falls back to jitting the
+   /// expression `funcName(columns...)`.
+   ///
+   /// An exception is thrown if the name of the new column is already in use in this branch of the
+   /// computation graph or if `funcName` is not a valid C++ function name.
+   /// Note that, as for other jitted expressions, the function must be thread safe when called
+   /// from multiple threads.
+   // clang-format on
+   RInterface<Proxied> Define(std::string_view name, std::string_view funcName, const ColumnNames_t &columns)
+   {
+      constexpr auto where = "Define";
+      RDFInternal::CheckValidCppVarName(name, where);
+      // these checks must be done before jitting lest we throw exceptions in jitted code
+      RDFInternal::CheckForRedefinition(where, name, fColRegister,
+                                        GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
+
+      auto jittedDefine =
+         RDFInternal::BookDefineFunc(name, funcName, columns, *fLoopManager, GetDataSource(), fColRegister);
+
+      RDFInternal::RColumnRegister newCols(fColRegister);
+      newCols.AddDefine(std::move(jittedDefine));
+
+      RInterface<Proxied> newInterface(fProxiedPtr, *fLoopManager, std::move(newCols));
+
+      return newInterface;
+   }
+
    ////////////////////////////////////////////////////////////////////////////
    /// \brief Overwrite the value and/or type of an existing column.
    /// \param[in] name The name of the column to redefine.

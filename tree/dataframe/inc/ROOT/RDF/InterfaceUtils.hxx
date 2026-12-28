@@ -480,6 +480,14 @@ std::shared_ptr<RJittedFilter> BookFilterJit(std::shared_ptr<RNodeBase> prevNode
 std::shared_ptr<RJittedDefine> BookDefineJit(std::string_view name, std::string_view expression, RLoopManager &lm,
                                              RDataSource *ds, const RColumnRegister &colRegister);
 
+/// Book a Define whose expression is a call to the named C++ function with the given columns as
+/// arguments. Avoids jitting a wrapper expression when the function can be resolved from
+/// interpreter metadata; falls back to BookDefineJit on the equivalent `funcName(columns...)`
+/// expression otherwise.
+std::shared_ptr<RJittedDefine> BookDefineFunc(std::string_view name, std::string_view funcName,
+                                             const ColumnNames_t &columns, RLoopManager &lm, RDataSource *ds,
+                                             const RColumnRegister &colRegister);
+
 std::shared_ptr<RJittedDefine> BookDefinePerSampleJit(std::string_view name, std::string_view expression,
                                                       RLoopManager &lm, const RColumnRegister &colRegister);
 

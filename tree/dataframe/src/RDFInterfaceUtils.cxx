@@ -53,6 +53,7 @@
 #include <cerrno>
 #include <cstdlib>  // for size_t
 #include <iterator> // for back_insert_iterator
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1302,12 +1303,20 @@ std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression)
    return access;
 }
 
-/// If the expression is the name of a column (possibly surrounded by spaces), optionally negated
-/// with a leading '!', return it. Return std::nullopt otherwise.
+/// If the expression is of one of the forms described in RSimpleFilterExpr, return its parts.
+/// Return std::nullopt otherwise.
 std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expression)
 {
    auto isIdentChar = [](char c, bool first) {
       return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (!first && c >= '0' && c <= '9');
+   };
+   auto isIdentifier = [&isIdentChar](std::string_view s) {
+      if (s.empty())
+         return false;
+      for (auto i = 0u; i < s.size(); ++i)
+         if (!isIdentChar(s[i], i == 0))
+            return false;
+      return true;
    };
    const auto trim = [](std::string_view s) {
       const auto b = s.find_first_not_of(" \t\n\r");
@@ -1317,13 +1326,43 @@ std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expressi
    };
 
    const std::string_view s = trim(expression);
-   const bool negate = !s.empty() && s.front() == '!';
-   const std::string_view col = trim(negate ? s.substr(1) : s);
-   if (col.empty())
+   if (s.empty())
       return std::nullopt;
-   for (auto i = 0u; i < col.size(); ++i)
-      if (!isIdentChar(col[i], i == 0))
-         return std::nullopt;
+
+   // comparison of a column with a numeric literal: colName <op> <number>
+   for (auto i = 0u; i < s.size(); ++i) {
+      const char c = s[i];
+      if (c != '>' && c != '<' && c != '=' && c != '!')
+         continue;
+      std::string_view op;
+      if (c == '>' || c == '<')
+         op = s.substr(i, i + 1 < s.size() && s[i + 1] == '=' ? 2 : 1);
+      else if (i + 1 < s.size() && s[i + 1] == '=')
+         op = s.substr(i, 2); // '==' and '!=' are the only operators starting with '=' or '!'
+      else
+         break; // e.g. the '!' of a negation or a stray '=': not a comparison
+      const std::string_view col = trim(s.substr(0, i));
+      const auto value = ParseNumericLiteral(trim(s.substr(i + op.size())));
+      if (!isIdentifier(col) || !value)
+         break;
+      RSimpleFilterExpr result;
+      result.kind = RSimpleFilterExpr::Kind::Comparison;
+      result.op = op == ">"    ? RSimpleFilterExpr::Op::GT
+                  : op == ">=" ? RSimpleFilterExpr::Op::GE
+                  : op == "<"  ? RSimpleFilterExpr::Op::LT
+                  : op == "<=" ? RSimpleFilterExpr::Op::LE
+                  : op == "==" ? RSimpleFilterExpr::Op::EQ
+                               : RSimpleFilterExpr::Op::NE;
+      result.col = col;
+      result.value = *value;
+      return result;
+   }
+
+   // column or negated column
+   const bool negate = s.front() == '!';
+   const std::string_view col = trim(negate ? s.substr(1) : s);
+   if (!isIdentifier(col))
+      return std::nullopt;
 
    RSimpleFilterExpr result;
    result.kind = negate ? RSimpleFilterExpr::Kind::NotBool : RSimpleFilterExpr::Kind::Bool;
@@ -1347,6 +1386,33 @@ BookFilterNoJit(F &&f, const std::string &col, const RColumnRegister &colRegiste
    JitFilterHelper(std::forward<F>(f), cols, colRegisterCopy, lm, jittedFilter.get());
    return jittedFilter;
 }
+
+/// Book the compiled filter for a "col <op> value" expression: the operator is selected at booking
+/// time, and the literal value is captured with the type of the corresponding C++ literal (int, long
+/// long or double) so that the comparison follows the same usual arithmetic conversions as the
+/// jitted expression would.
+template <typename T, typename V>
+std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
+BookComparisonFilter(const RSimpleFilterExpr &e, V value, const RColumnRegister &colRegister,
+                     std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, std::string_view name,
+                     ROOT::Detail::RDF::RLoopManager &lm)
+{
+   switch (e.op) {
+   case RSimpleFilterExpr::Op::GT:
+      return BookFilterNoJit([value](const T x) { return x > value; }, e.col, colRegister, prevNode, name, lm);
+   case RSimpleFilterExpr::Op::GE:
+      return BookFilterNoJit([value](const T x) { return x >= value; }, e.col, colRegister, prevNode, name, lm);
+   case RSimpleFilterExpr::Op::LT:
+      return BookFilterNoJit([value](const T x) { return x < value; }, e.col, colRegister, prevNode, name, lm);
+   case RSimpleFilterExpr::Op::LE:
+      return BookFilterNoJit([value](const T x) { return x <= value; }, e.col, colRegister, prevNode, name, lm);
+   case RSimpleFilterExpr::Op::EQ:
+      return BookFilterNoJit([value](const T x) { return x == value; }, e.col, colRegister, prevNode, name, lm);
+   case RSimpleFilterExpr::Op::NE:
+      return BookFilterNoJit([value](const T x) { return x != value; }, e.col, colRegister, prevNode, name, lm);
+   }
+   return nullptr; // unreachable
+}
 } // namespace
 
 std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
@@ -1363,11 +1429,54 @@ BookSimpleFilter(const RSimpleFilterExpr &e, const std::string &colTypeName, con
 
    // "col" / "!col": the jitted expression evaluates to (the negation of) the column value,
    // which must be a bool
-   if (*colId != typeid(bool))
-      return nullptr;
-   return e.kind == RSimpleFilterExpr::Kind::Bool
-             ? BookFilterNoJit([](const bool b) { return b; }, e.col, colRegister, prevNode, name, lm)
-             : BookFilterNoJit([](const bool b) { return !b; }, e.col, colRegister, prevNode, name, lm);
+   if (e.kind != RSimpleFilterExpr::Kind::Comparison) {
+      if (*colId != typeid(bool))
+         return nullptr;
+      return e.kind == RSimpleFilterExpr::Kind::Bool
+                ? BookFilterNoJit([](const bool b) { return b; }, e.col, colRegister, prevNode, name, lm)
+                : BookFilterNoJit([](const bool b) { return !b; }, e.col, colRegister, prevNode, name, lm);
+   }
+
+   // "col <op> <number>" on a scalar column: dispatch on the column type and on the type of the
+   // C++ literal the number corresponds to (int, long long or double, see ParseNumericLiteral)
+   auto bookTyped = [&](auto xTag) -> std::shared_ptr<ROOT::Detail::RDF::RJittedFilter> {
+      using T = typename decltype(xTag)::type;
+      if (!e.value.isInt)
+         return BookComparisonFilter<T>(e, e.value.d, colRegister, prevNode, name, lm);
+      if (e.value.i >= std::numeric_limits<int>::min() && e.value.i <= std::numeric_limits<int>::max())
+         return BookComparisonFilter<T>(e, static_cast<int>(e.value.i), colRegister, prevNode, name, lm);
+      return BookComparisonFilter<T>(e, e.value.i, colRegister, prevNode, name, lm);
+   };
+   if (*colId == typeid(bool))
+      return bookTyped(RTypeTag<bool>{});
+   if (*colId == typeid(char))
+      return bookTyped(RTypeTag<char>{});
+   if (*colId == typeid(signed char))
+      return bookTyped(RTypeTag<signed char>{});
+   if (*colId == typeid(unsigned char))
+      return bookTyped(RTypeTag<unsigned char>{});
+   if (*colId == typeid(short))
+      return bookTyped(RTypeTag<short>{});
+   if (*colId == typeid(unsigned short))
+      return bookTyped(RTypeTag<unsigned short>{});
+   if (*colId == typeid(int))
+      return bookTyped(RTypeTag<int>{});
+   if (*colId == typeid(unsigned int))
+      return bookTyped(RTypeTag<unsigned int>{});
+   if (*colId == typeid(long))
+      return bookTyped(RTypeTag<long>{});
+   if (*colId == typeid(unsigned long))
+      return bookTyped(RTypeTag<unsigned long>{});
+   if (*colId == typeid(long long))
+      return bookTyped(RTypeTag<long long>{});
+   if (*colId == typeid(unsigned long long))
+      return bookTyped(RTypeTag<unsigned long long>{});
+   if (*colId == typeid(float))
+      return bookTyped(RTypeTag<float>{});
+   if (*colId == typeid(double))
+      return bookTyped(RTypeTag<double>{});
+
+   return nullptr;
 }
 
 void CheckForDuplicateSnapshotColumns(const ColumnNames_t &cols)

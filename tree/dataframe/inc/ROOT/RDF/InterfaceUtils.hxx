@@ -547,15 +547,20 @@ struct RRvecAccess {
 /// characters, return its parts. Return std::nullopt otherwise.
 std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression);
 
-/// A Filter expression that boils down to a simple per-entry selection on one scalar column:
-/// currently the column itself ("colName") or its negation ("!colName"), i.e. cuts on a boolean column.
+/// A Filter expression that boils down to a simple per-entry selection on one scalar column: the
+/// column itself ("colName"), its negation ("!colName") or a comparison of the column with a numeric
+/// literal ("colName <op> <number>").
 struct RSimpleFilterExpr {
-   enum class Kind { Bool, NotBool };
+   enum class Kind { Bool, NotBool, Comparison };
+   enum class Op { GT, GE, LT, LE, EQ, NE };
    Kind kind = Kind::Bool;
+   Op op = Op::GT;        // only meaningful for Kind::Comparison
    std::string col;
+   RNumericLiteral value; // only meaningful for Kind::Comparison
 };
 
-/// If the expression is of one of the forms above (possibly surrounded by spaces), return its parts.
+/// If the expression is of one of the forms above (with <op> one of >, >=, <, <=, ==, != and the number
+/// an integer or floating-point literal, possibly surrounded by spaces), return its parts.
 /// Return std::nullopt otherwise.
 std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expression);
 

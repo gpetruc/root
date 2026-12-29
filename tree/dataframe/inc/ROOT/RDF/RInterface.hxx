@@ -347,7 +347,7 @@ public:
    RInterface<RDFDetail::RJittedFilter> Filter(std::string_view expression, std::string_view name = "")
    {
       // Optimization: book simple selections on one scalar column with a compiled filter rather than
-      // jitting them, e.g. a cut on a boolean column ("boolCol").
+      // jitting them: "boolCol", "!boolCol" and "col <op> <number>" with <op> one of >, >=, <, <=, ==, !=.
       if (const auto simpleExpr = RDFInternal::ParseSimpleFilterExpr(expression)) {
          std::shared_ptr<RDFDetail::RJittedFilter> typedFilter;
          try {

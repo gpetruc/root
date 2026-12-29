@@ -1302,8 +1302,8 @@ std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression)
    return access;
 }
 
-/// If the expression is the name of a column (possibly surrounded by spaces), return it.
-/// Return std::nullopt otherwise.
+/// If the expression is the name of a column (possibly surrounded by spaces), optionally negated
+/// with a leading '!', return it. Return std::nullopt otherwise.
 std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expression)
 {
    auto isIdentChar = [](char c, bool first) {
@@ -1316,7 +1316,9 @@ std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expressi
       return s.substr(b, s.find_last_not_of(" \t\n\r") - b + 1);
    };
 
-   const std::string_view col = trim(expression);
+   const std::string_view s = trim(expression);
+   const bool negate = !s.empty() && s.front() == '!';
+   const std::string_view col = trim(negate ? s.substr(1) : s);
    if (col.empty())
       return std::nullopt;
    for (auto i = 0u; i < col.size(); ++i)
@@ -1324,7 +1326,7 @@ std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expressi
          return std::nullopt;
 
    RSimpleFilterExpr result;
-   result.kind = RSimpleFilterExpr::Kind::Bool;
+   result.kind = negate ? RSimpleFilterExpr::Kind::NotBool : RSimpleFilterExpr::Kind::Bool;
    result.col = col;
    return result;
 }
@@ -1359,14 +1361,13 @@ BookSimpleFilter(const RSimpleFilterExpr &e, const std::string &colTypeName, con
       return nullptr; // unknown type: fall back to jitting
    }
 
-   // "col": the jitted expression evaluates to the column value, which must be a bool
-   if (e.kind == RSimpleFilterExpr::Kind::Bool) {
-      if (*colId != typeid(bool))
-         return nullptr;
-      return BookFilterNoJit([](const bool b) { return b; }, e.col, colRegister, prevNode, name, lm);
-   }
-
-   return nullptr;
+   // "col" / "!col": the jitted expression evaluates to (the negation of) the column value,
+   // which must be a bool
+   if (*colId != typeid(bool))
+      return nullptr;
+   return e.kind == RSimpleFilterExpr::Kind::Bool
+             ? BookFilterNoJit([](const bool b) { return b; }, e.col, colRegister, prevNode, name, lm)
+             : BookFilterNoJit([](const bool b) { return !b; }, e.col, colRegister, prevNode, name, lm);
 }
 
 void CheckForDuplicateSnapshotColumns(const ColumnNames_t &cols)

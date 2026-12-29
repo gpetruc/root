@@ -548,9 +548,9 @@ struct RRvecAccess {
 std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression);
 
 /// A Filter expression that boils down to a simple per-entry selection on one scalar column:
-/// currently the column itself ("colName"), i.e. a cut on a boolean column.
+/// currently the column itself ("colName") or its negation ("!colName"), i.e. cuts on a boolean column.
 struct RSimpleFilterExpr {
-   enum class Kind { Bool };
+   enum class Kind { Bool, NotBool };
    Kind kind = Kind::Bool;
    std::string col;
 };

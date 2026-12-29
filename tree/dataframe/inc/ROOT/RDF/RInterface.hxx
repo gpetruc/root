@@ -648,6 +648,11 @@ public:
             return *typed;
       }
 
+      // Optimization: an expression that is just the name of a column books a compiled Define copying the value
+      // of that column rather than jitting the expression (when the column type is a simple one).
+      if (auto copyDefine = BookCopyDefineIfPossible(name, expression, /*redefine=*/false))
+         return *copyDefine;
+
       auto jittedDefine = RDFInternal::BookDefineJit(name, expression, *fLoopManager, GetDataSource(), fColRegister);
 
       RDFInternal::RColumnRegister newCols(fColRegister);
@@ -787,6 +792,11 @@ public:
       RDFInternal::CheckForDefinition(where, name, fColRegister,
                                       GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
       RDFInternal::CheckForNoVariations(where, name, fColRegister);
+
+      // Optimization: an expression that is just the name of a column books a compiled Redefine copying the value
+      // of that column rather than jitting the expression (when the column type is a simple one).
+      if (auto copyDefine = BookCopyDefineIfPossible(name, expression, /*redefine=*/true))
+         return *copyDefine;
 
       auto jittedDefine = RDFInternal::BookDefineJit(name, expression, *fLoopManager, GetDataSource(), fColRegister);
 
@@ -4289,6 +4299,75 @@ public:
    // End of the doxygen group for user-defined actions
 
 private:
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Book a compiled Define (or Redefine) copying the value of the column named by `expression` rather
+   /// than jitting it, if `expression` is just the name of a column of one of a few simple types.
+   /// Return an empty std::optional otherwise, in which case the caller will jit the expression.
+   /// The resulting column is equivalent to the jitted one: its values are copies of the source column values and
+   /// its type is the type of the source column (only simple types whose type name round-trips through RTTI are
+   /// accepted, so that the typed Define reports exactly the same type name as the jitted one).
+   std::optional<RInterface<Proxied>> BookCopyDefineIfPossible(std::string_view name, std::string_view expression,
+                                                              bool redefine)
+   {
+      // cheap syntactic pre-filter: the expression must look like a column name (e.g. "pt", "fr.pt", "#jets")
+      auto isNameChar = [](char c, bool first) {
+         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '#' ||
+                (!first && ((c >= '0' && c <= '9') || c == '.'));
+      };
+      const auto begin = expression.find_first_not_of(" \t\n\r");
+      if (begin == std::string_view::npos)
+         return std::nullopt;
+      const std::string_view trimmed = expression.substr(begin, expression.find_last_not_of(" \t\n\r") - begin + 1);
+      for (auto i = 0u; i < trimmed.size(); ++i)
+         if (!isNameChar(trimmed[i], i == 0) || (trimmed[i] == '.' && (i == 0 || i + 1 == trimmed.size())))
+            return std::nullopt;
+      const std::string srcCol(trimmed);
+
+      std::string srcTypeName;
+      try {
+         srcTypeName = GetColumnType(srcCol);
+         // Only take the fast path if the typed Define would report exactly the same type name as the jitted one
+         // (e.g. skip column types whose name is a typedef spelling that does not round-trip through RTTI)
+         if (RDFInternal::TypeID2TypeName(RDFInternal::TypeName2TypeID(srcTypeName)) != srcTypeName)
+            return std::nullopt;
+      } catch (const std::exception &) {
+         // not a column, or type unknown to the interpreter: fall back to jitting, which raises the proper error if any
+         return std::nullopt;
+      }
+
+      auto book = [&](auto xTag) -> std::optional<RInterface<Proxied>> {
+         using X = typename decltype(xTag)::type;
+         auto copy = [](const X &v) -> X { return v; };
+         return redefine ? Redefine(name, copy, ColumnNames_t{srcCol}) : Define(name, copy, ColumnNames_t{srcCol});
+      };
+
+      const auto &srcId = RDFInternal::TypeName2TypeID(srcTypeName);
+      if (srcId == typeid(bool))
+         return book(RDFInternal::RTypeTag<bool>{});
+      if (srcId == typeid(int))
+         return book(RDFInternal::RTypeTag<int>{});
+      if (srcId == typeid(unsigned int))
+         return book(RDFInternal::RTypeTag<unsigned int>{});
+      if (srcId == typeid(Long64_t))
+         return book(RDFInternal::RTypeTag<Long64_t>{});
+      if (srcId == typeid(ULong64_t))
+         return book(RDFInternal::RTypeTag<ULong64_t>{});
+      if (srcId == typeid(float))
+         return book(RDFInternal::RTypeTag<float>{});
+      if (srcId == typeid(double))
+         return book(RDFInternal::RTypeTag<double>{});
+      if (srcId == typeid(ROOT::VecOps::RVec<bool>))
+         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<bool>>{});
+      if (srcId == typeid(ROOT::VecOps::RVec<int>))
+         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<int>>{});
+      if (srcId == typeid(ROOT::VecOps::RVec<float>))
+         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<float>>{});
+      if (srcId == typeid(ROOT::VecOps::RVec<double>))
+         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<double>>{});
+
+      return std::nullopt;
+   }
+
    template <typename F, typename DefineType, typename RetType = typename TTraits::CallableTraits<F>::ret_type>
    std::enable_if_t<std::is_default_constructible<RetType>::value, RInterface<Proxied>>
    DefineImpl(std::string_view name, F &&expression, const ColumnNames_t &columns, const std::string &where)

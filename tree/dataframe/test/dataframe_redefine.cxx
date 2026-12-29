@@ -212,3 +212,22 @@ TEST(Redefine, ErrorOnNonExistingColumn)
    EXPECT_THROW(df.Redefine("x", [](int x) { return x * 42; }, {"x"}), std::runtime_error);
    EXPECT_THROW(df.Redefine("x", "42"), std::runtime_error);
 }
+
+TEST(Redefine, CopyExpression)
+{
+   // Redefine with an expression that is just the name of another column copies it
+   // (compiled, no jitting), with the type and values of the source column
+   auto df = ROOT::RDataFrame(10).Define("x", [] { return 1; }).Define("y", [] { return 2.; });
+   auto d1 = df.Redefine("x", "y");
+   EXPECT_EQ(*d1.Max<double>("x"), 2.); // the type can change, like for any Redefine
+   EXPECT_EQ(*d1.Max<double>("y"), 2.); // the source column is untouched
+
+   // the source can be an alias, and spaces around the name are fine
+   auto d2 = df.Alias("z", "y").Redefine("x", " z ");
+   EXPECT_EQ(*d2.Max<double>("x"), 2.);
+   EXPECT_EQ(d2.GetColumnType("x"), "double");
+
+   // self-copy: the old value of the column is preserved by the Redefine
+   auto d3 = df.Redefine("x", "x");
+   EXPECT_EQ(*d3.Max<int>("x"), 1);
+}

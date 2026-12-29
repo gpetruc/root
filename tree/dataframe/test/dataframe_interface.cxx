@@ -1095,3 +1095,61 @@ TEST(RDataFrameInterface, GetNFilesFromMoreFiles)
    ROOT::RDataFrame df{"t", filenames};
    EXPECT_EQ(df.GetNFiles(), 3);
 }
+
+// An expression that is just the name of a column is booked as a compiled copy-Define for simple column
+// types rather than jitted: the resulting column must be equivalent to the jitted one.
+TEST(RDataFrameInterface, CopyDefineOfColumn)
+{
+   ROOT::RDataFrame df(3);
+   auto d = df.Define("i", [] { return 42; })
+               .Define("u", [] { return 7u; })
+               .Define("f", [] { return 1.f; })
+               .Define("b", [] { return true; })
+               .Define("vi", [] { return ROOT::RVecI{1, 2}; })
+               .Define("vf", [] { return ROOT::RVecF{1.f, 2.f}; })
+               .Define("vd", [] { return ROOT::RVecD{1., 2.}; })
+               .Define("vb", [] { return ROOT::RVecB{true, false}; });
+   auto c = d.Define("i2", "i")
+               .Define("u2", "u")
+               .Define("f2", "f")
+               .Define("b2", "b")
+               .Define("vi2", "vi")
+               .Define("vf2", "vf")
+               .Define("vd2", "vd")
+               .Define("vb2", "vb");
+
+   // the copy has the same type as the source column
+   for (const auto &name : {"i", "u", "f", "b", "vi", "vf", "vd", "vb"})
+      EXPECT_EQ(c.GetColumnType(std::string(name) + "2"), c.GetColumnType(name));
+
+   // ...and the same values
+   EXPECT_EQ(*c.Max<int>("i2"), 42);
+   EXPECT_EQ(*c.Max<unsigned int>("u2"), 7u);
+   EXPECT_EQ(*c.Max<float>("f2"), 1.f);
+   auto bi = *c.Take<bool>("b2");
+   EXPECT_EQ(bi.size(), 3u);
+   EXPECT_TRUE(bi[0]);
+   auto vi = *c.Take<ROOT::RVecI>("vi2");
+   ASSERT_EQ(vi.size(), 3u);
+   EXPECT_EQ(vi[0].size(), 2u);
+   EXPECT_EQ(vi[0][0], 1);
+   EXPECT_EQ(vi[0][1], 2);
+   auto vf = *c.Take<ROOT::RVecF>("vf2");
+   ASSERT_EQ(vf.size(), 3u);
+   EXPECT_EQ(vf[0].size(), 2u);
+   EXPECT_EQ(vf[0][0], 1.f);
+   EXPECT_EQ(vf[0][1], 2.f);
+   auto vd = *c.Take<ROOT::RVecD>("vd2");
+   ASSERT_EQ(vd.size(), 3u);
+   EXPECT_EQ(vd[0].size(), 2u);
+   EXPECT_EQ(vd[0][0], 1.);
+   EXPECT_EQ(vd[0][1], 2.);
+   auto vb = *c.Take<ROOT::RVecB>("vb2");
+   ASSERT_EQ(vb.size(), 3u);
+   EXPECT_EQ(vb[0].size(), 2u);
+   EXPECT_TRUE(vb[0][0]);
+   EXPECT_FALSE(vb[0][1]);
+
+   // expressions that are not column names still go through jitting
+   EXPECT_EQ(*c.Define("i3", "i + 1").Max<int>("i3"), 43);
+}

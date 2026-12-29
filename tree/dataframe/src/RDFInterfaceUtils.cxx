@@ -1302,6 +1302,73 @@ std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression)
    return access;
 }
 
+/// If the expression is the name of a column (possibly surrounded by spaces), return it.
+/// Return std::nullopt otherwise.
+std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expression)
+{
+   auto isIdentChar = [](char c, bool first) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (!first && c >= '0' && c <= '9');
+   };
+   const auto trim = [](std::string_view s) {
+      const auto b = s.find_first_not_of(" \t\n\r");
+      if (b == std::string_view::npos)
+         return std::string_view{};
+      return s.substr(b, s.find_last_not_of(" \t\n\r") - b + 1);
+   };
+
+   const std::string_view col = trim(expression);
+   if (col.empty())
+      return std::nullopt;
+   for (auto i = 0u; i < col.size(); ++i)
+      if (!isIdentChar(col[i], i == 0))
+         return std::nullopt;
+
+   RSimpleFilterExpr result;
+   result.kind = RSimpleFilterExpr::Kind::Bool;
+   result.col = col;
+   return result;
+}
+
+namespace {
+/// Book the compiled filter and wrap it in the RJittedFilter that the jitted path would have produced:
+/// the same bookkeeping as JitFilterHelper, performed at booking time rather than at jitting time.
+template <typename F>
+std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
+BookFilterNoJit(F &&f, const std::string &col, const RColumnRegister &colRegister,
+                std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, std::string_view name,
+                ROOT::Detail::RDF::RLoopManager &lm)
+{
+   const ColumnNames_t cols{col};
+   auto jittedFilter = std::make_shared<ROOT::Detail::RDF::RJittedFilter>(
+      &lm, name, Union(colRegister.GetVariationDeps(cols), prevNode->GetVariations()), std::move(prevNode));
+   RColumnRegister colRegisterCopy(colRegister);
+   JitFilterHelper(std::forward<F>(f), cols, colRegisterCopy, lm, jittedFilter.get());
+   return jittedFilter;
+}
+} // namespace
+
+std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
+BookSimpleFilter(const RSimpleFilterExpr &e, const std::string &colTypeName, const RColumnRegister &colRegister,
+                 std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, std::string_view name,
+                 ROOT::Detail::RDF::RLoopManager &lm)
+{
+   const std::type_info *colId = nullptr;
+   try {
+      colId = &TypeName2TypeID(colTypeName);
+   } catch (const std::exception &) {
+      return nullptr; // unknown type: fall back to jitting
+   }
+
+   // "col": the jitted expression evaluates to the column value, which must be a bool
+   if (e.kind == RSimpleFilterExpr::Kind::Bool) {
+      if (*colId != typeid(bool))
+         return nullptr;
+      return BookFilterNoJit([](const bool b) { return b; }, e.col, colRegister, prevNode, name, lm);
+   }
+
+   return nullptr;
+}
+
 void CheckForDuplicateSnapshotColumns(const ColumnNames_t &cols)
 {
    std::unordered_set<std::string> uniqueCols;

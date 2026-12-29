@@ -547,6 +547,29 @@ struct RRvecAccess {
 /// characters, return its parts. Return std::nullopt otherwise.
 std::optional<RRvecAccess> ParseRVecAccess(std::string_view expression);
 
+/// A Filter expression that boils down to a simple per-entry selection on one scalar column:
+/// currently the column itself ("colName"), i.e. a cut on a boolean column.
+struct RSimpleFilterExpr {
+   enum class Kind { Bool };
+   Kind kind = Kind::Bool;
+   std::string col;
+};
+
+/// If the expression is of one of the forms above (possibly surrounded by spaces), return its parts.
+/// Return std::nullopt otherwise.
+std::optional<RSimpleFilterExpr> ParseSimpleFilterExpr(std::string_view expression);
+
+/// Book a compiled Filter for a simple single-column expression parsed by ParseSimpleFilterExpr, without
+/// jitting. This performs the same bookkeeping as the jitted path (see JitFilterHelper): the concrete
+/// filter is wrapped in the RJittedFilter that BookFilterJit would have produced.
+/// colTypeName is the type of the input column: if it is not compatible with the expression, no filter is
+/// booked and nullptr is returned (callers should then fall back to jitting, which raises the appropriate
+/// error).
+std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
+BookSimpleFilter(const RSimpleFilterExpr &expr, const std::string &colTypeName, const RColumnRegister &colRegister,
+                 std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, std::string_view name,
+                 ROOT::Detail::RDF::RLoopManager &lm);
+
 template <typename T>
 void AddDSColumnsHelper(const std::string &colName, RLoopManager &lm, RDataSource &ds, RColumnRegister &colRegister)
 {

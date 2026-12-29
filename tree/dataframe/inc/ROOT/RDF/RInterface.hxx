@@ -346,6 +346,20 @@ public:
    /// ~~~
    RInterface<RDFDetail::RJittedFilter> Filter(std::string_view expression, std::string_view name = "")
    {
+      // Optimization: book simple selections on one scalar column with a compiled filter rather than
+      // jitting them, e.g. a cut on a boolean column ("boolCol").
+      if (const auto simpleExpr = RDFInternal::ParseSimpleFilterExpr(expression)) {
+         std::shared_ptr<RDFDetail::RJittedFilter> typedFilter;
+         try {
+            typedFilter = RDFInternal::BookSimpleFilter(*simpleExpr, GetColumnType(simpleExpr->col), fColRegister,
+                                                        RDFInternal::UpcastNode(fProxiedPtr), name, *fLoopManager);
+         } catch (const std::exception &) {
+            // unknown column or type: fall back to jitting, which raises the proper error if any
+         }
+         if (typedFilter)
+            return RInterface<RDFDetail::RJittedFilter>(std::move(typedFilter), *fLoopManager, fColRegister);
+      }
+
       const auto jittedFilter = RDFInternal::BookFilterJit(RDFInternal::UpcastNode(fProxiedPtr), name, expression,
                                                            fColRegister, nullptr, GetDataSource());
 

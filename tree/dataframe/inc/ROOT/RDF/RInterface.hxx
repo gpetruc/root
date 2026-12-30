@@ -346,24 +346,9 @@ public:
    /// ~~~
    RInterface<RDFDetail::RJittedFilter> Filter(std::string_view expression, std::string_view name = "")
    {
-      // Optimization: book simple selections on one scalar column with a compiled filter rather than
-      // jitting them: "boolCol", "!boolCol" and "col <op> <number>" with <op> one of >, >=, <, <=, ==, !=.
-      if (const auto simpleExpr = RDFInternal::ParseSimpleFilterExpr(expression)) {
-         std::shared_ptr<RDFDetail::RJittedFilter> typedFilter;
-         try {
-            typedFilter = RDFInternal::BookSimpleFilter(*simpleExpr, GetColumnType(simpleExpr->col), fColRegister,
-                                                        RDFInternal::UpcastNode(fProxiedPtr), name, *fLoopManager);
-         } catch (const std::exception &) {
-            // unknown column or type: fall back to jitting, which raises the proper error if any
-         }
-         if (typedFilter)
-            return RInterface<RDFDetail::RJittedFilter>(std::move(typedFilter), *fLoopManager, fColRegister);
-      }
-
-      const auto jittedFilter = RDFInternal::BookFilterJit(RDFInternal::UpcastNode(fProxiedPtr), name, expression,
-                                                           fColRegister, nullptr, GetDataSource());
-
-      return RInterface<RDFDetail::RJittedFilter>(std::move(jittedFilter), *fLoopManager, fColRegister);
+      auto filter = RDFInternal::BookFilterString(expression, name, RDFInternal::UpcastNode(fProxiedPtr),
+                                                  fColRegister, *fLoopManager, GetDataSource());
+      return RInterface<RDFDetail::RJittedFilter>(std::move(filter), *fLoopManager, fColRegister);
    }
 
    ////////////////////////////////////////////////////////////////////////////
@@ -598,83 +583,8 @@ public:
    /// Refer to the first overload of this method for the full documentation.
    RInterface<Proxied> Define(std::string_view name, std::string_view expression)
    {
-      constexpr auto where = "Define";
-      RDFInternal::CheckValidCppVarName(name, where);
-      // these checks must be done before jitting lest we throw exceptions in jitted code
-      RDFInternal::CheckForRedefinition(where, name, fColRegister,
-                                        GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
-
-      // Optimization: book a plain numeric literal expression with a compiled Define capturing the
-      // value rather than jitting it (the column type is the type of the C++ literal: int or double).
-      if (const auto literal = RDFInternal::ParseNumericLiteral(expression)) {
-         if (literal->isInt) {
-            if (literal->i >= std::numeric_limits<int>::min() && literal->i <= std::numeric_limits<int>::max()) {
-               const int value = static_cast<int>(literal->i);
-               return Define(name, [value]() -> int { return value; }, {});
-            }
-         } else {
-            const double value = literal->d;
-            return Define(name, [value]() -> double { return value; }, {});
-         }
-      }
-
-      // Optimization: book an indexing expression on an RVec column with a compiled Define doing
-      // the same indexing rather than jitting it: col[idx] with col an RVec of int/float/double and
-      // idx an integer literal, an integer column or an RVec<int> column.
-      if (const auto access = RDFInternal::ParseRVecAccess(expression)) {
-         const std::type_info *vecId = nullptr, *idxId = nullptr;
-         try {
-            vecId = &RDFInternal::TypeName2TypeID(GetColumnType(access->vecCol));
-            if (!access->idxIsLiteral)
-               idxId = &RDFInternal::TypeName2TypeID(GetColumnType(access->idx));
-         } catch (const std::exception &) {
-            // unknown columns or types: fall back to jitting, which raises the proper error if any
-         }
-         // book a compiled Define performing the very same indexing operation
-         auto bookTyped = [&](auto xTag) -> std::optional<RInterface<Proxied>> {
-            using X = typename decltype(xTag)::type;
-            if (access->idxIsLiteral) {
-               if (access->idxValue < std::numeric_limits<int>::min() ||
-                   access->idxValue > std::numeric_limits<int>::max())
-                  return std::nullopt;
-               const int idx = static_cast<int>(access->idxValue);
-               return Define(name, [idx](const ROOT::VecOps::RVec<X> &v) -> X { return v[idx]; }, {access->vecCol});
-            }
-            if (idxId != nullptr && *idxId == typeid(int))
-               return Define(name, [](const ROOT::VecOps::RVec<X> &v, const int &i) -> X { return v[i]; },
-                             {access->vecCol, access->idx});
-            if (idxId != nullptr && *idxId == typeid(ROOT::VecOps::RVec<int>))
-               return Define(
-                  name, [](const ROOT::VecOps::RVec<X> &v, const ROOT::VecOps::RVec<int> &m) -> ROOT::VecOps::RVec<X> {
-                     return v[m];
-                  },
-                  {access->vecCol, access->idx});
-            return std::nullopt;
-         };
-         std::optional<RInterface<Proxied>> typed;
-         if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<float>))
-            typed = bookTyped(RDFInternal::RTypeTag<float>{});
-         else if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<double>))
-            typed = bookTyped(RDFInternal::RTypeTag<double>{});
-         else if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<int>))
-            typed = bookTyped(RDFInternal::RTypeTag<int>{});
-         if (typed.has_value())
-            return *typed;
-      }
-
-      // Optimization: an expression that is just the name of a column books a compiled Define copying the value
-      // of that column rather than jitting the expression (when the column type is a simple one).
-      if (auto copyDefine = BookCopyDefineIfPossible(name, expression, /*redefine=*/false))
-         return *copyDefine;
-
-      auto jittedDefine = RDFInternal::BookDefineJit(name, expression, *fLoopManager, GetDataSource(), fColRegister);
-
-      RDFInternal::RColumnRegister newCols(fColRegister);
-      newCols.AddDefine(std::move(jittedDefine));
-
-      RInterface<Proxied> newInterface(fProxiedPtr, *fLoopManager, std::move(newCols));
-
-      return newInterface;
+      auto newCols = RDFInternal::BookDefineString(name, expression, fColRegister, *fLoopManager, GetDataSource());
+      return RInterface<Proxied>(fProxiedPtr, *fLoopManager, std::move(newCols));
    }
 
    // clang-format off
@@ -710,21 +620,9 @@ public:
    // clang-format on
    RInterface<Proxied> Define(std::string_view name, std::string_view funcName, const ColumnNames_t &columns)
    {
-      constexpr auto where = "Define";
-      RDFInternal::CheckValidCppVarName(name, where);
-      // these checks must be done before jitting lest we throw exceptions in jitted code
-      RDFInternal::CheckForRedefinition(where, name, fColRegister,
-                                        GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
-
-      auto jittedDefine =
-         RDFInternal::BookDefineFunc(name, funcName, columns, *fLoopManager, GetDataSource(), fColRegister);
-
-      RDFInternal::RColumnRegister newCols(fColRegister);
-      newCols.AddDefine(std::move(jittedDefine));
-
-      RInterface<Proxied> newInterface(fProxiedPtr, *fLoopManager, std::move(newCols));
-
-      return newInterface;
+      auto newCols =
+         RDFInternal::BookDefineFuncString(name, funcName, columns, fColRegister, *fLoopManager, GetDataSource());
+      return RInterface<Proxied>(fProxiedPtr, *fLoopManager, std::move(newCols));
    }
 
    ////////////////////////////////////////////////////////////////////////////
@@ -801,25 +699,8 @@ public:
    /// See the corresponding Define() overload for more information.
    RInterface<Proxied> Redefine(std::string_view name, std::string_view expression)
    {
-      constexpr auto where = "Redefine";
-      RDFInternal::CheckValidCppVarName(name, where);
-      RDFInternal::CheckForDefinition(where, name, fColRegister,
-                                      GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
-      RDFInternal::CheckForNoVariations(where, name, fColRegister);
-
-      // Optimization: an expression that is just the name of a column books a compiled Redefine copying the value
-      // of that column rather than jitting the expression (when the column type is a simple one).
-      if (auto copyDefine = BookCopyDefineIfPossible(name, expression, /*redefine=*/true))
-         return *copyDefine;
-
-      auto jittedDefine = RDFInternal::BookDefineJit(name, expression, *fLoopManager, GetDataSource(), fColRegister);
-
-      RDFInternal::RColumnRegister newCols(fColRegister);
-      newCols.AddDefine(std::move(jittedDefine));
-
-      RInterface<Proxied> newInterface(fProxiedPtr, *fLoopManager, std::move(newCols));
-
-      return newInterface;
+      auto newCols = RDFInternal::BookRedefineString(name, expression, fColRegister, *fLoopManager, GetDataSource());
+      return RInterface<Proxied>(fProxiedPtr, *fLoopManager, std::move(newCols));
    }
 
    ////////////////////////////////////////////////////////////////////////////
@@ -2301,28 +2182,31 @@ public:
          throw std::invalid_argument(msg);
       }
 
-      // Optimization: if this is a 1-dimensional histogram of a single column whose type is known
-      // here, book the compiled action directly rather than jitting one.
+#ifdef R__HAS_ROOT7
+      // Optimization: if this is a 1-dimensional histogram of a single column whose type is known,
+      // book the compiled action directly rather than jitting one. The dispatch and typing live in
+      // the compiled library so that Python/Cling does not have to JIT-compile them.
       if constexpr (std::is_same_v<ColumnType, RDFDetail::RInferredType> && sizeof...(ColumnTypes) == 0) {
          if (columnList.size() == 1) {
-            const std::type_info *colId = nullptr;
-            try {
-               colId = &RDFInternal::TypeName2TypeID(GetColumnType(columnList.front()));
-            } catch (const std::exception &) {
-               // unknown column type: fall back to jitting, which raises the proper error if any
+            std::optional<RResultPtr<ROOT::Experimental::RHist<BinContentType>>> typed;
+            if constexpr (std::is_same_v<BinContentType, ROOT::Experimental::RBinWithError>) {
+               typed = RDFInternal::BookRHist1DInferred(h, columnList, {}, false,
+                                                        RDFInternal::UpcastNode(fProxiedPtr), *fLoopManager,
+                                                        fColRegister);
+            } else if constexpr (std::is_same_v<BinContentType, double>) {
+               typed = RDFInternal::BookRHist1DInferred(h, columnList, {}, false,
+                                                        RDFInternal::UpcastNode(fProxiedPtr), *fLoopManager,
+                                                        fColRegister);
+            } else if constexpr (std::is_same_v<BinContentType, float>) {
+               typed = RDFInternal::BookRHist1DInferred(h, columnList, {}, false,
+                                                        RDFInternal::UpcastNode(fProxiedPtr), *fLoopManager,
+                                                        fColRegister);
             }
-            if (colId != nullptr) {
-               if (*colId == typeid(float))
-                  return Hist<float>(h, columnList);
-               if (*colId == typeid(double))
-                  return Hist<double>(h, columnList);
-               if (*colId == typeid(int))
-                  return Hist<int>(h, columnList);
-               if (*colId == typeid(ROOT::VecOps::RVec<float>))
-                  return Hist<ROOT::VecOps::RVec<float>>(h, columnList);
-            }
+            if (typed.has_value())
+               return *typed;
          }
       }
+#endif
 
       return CreateAction<RDFInternal::ActionTags::Hist, ColumnType, ColumnTypes...>(columnList, h, h, fProxiedPtr,
                                                                                      columnList.size());
@@ -2448,38 +2332,30 @@ public:
       ColumnNames_t columnListWithWeights(columnList);
       columnListWithWeights.push_back(std::string(wName));
 
+#ifdef R__HAS_ROOT7
       // Optimization: if this is a 1-dimensional histogram of a single column and the types of the
-      // column and of the weight are known here, book the compiled action directly rather than
-      // jitting one.
+      // column and of the weight are known, book the compiled action directly rather than jitting one.
       if constexpr (std::is_same_v<ColumnType, RDFDetail::RInferredType> && sizeof...(ColumnTypes) == 0) {
          if (columnList.size() == 1) {
-            const std::type_info *colId = nullptr, *wId = nullptr;
-            try {
-               colId = &RDFInternal::TypeName2TypeID(GetColumnType(columnList.front()));
-               wId = &RDFInternal::TypeName2TypeID(GetColumnType(wName));
-            } catch (const std::exception &) {
-               // unknown column types: fall back to jitting, which raises the proper error if any
+            std::optional<RResultPtr<ROOT::Experimental::RHist<BinContentType>>> typed;
+            if constexpr (std::is_same_v<BinContentType, ROOT::Experimental::RBinWithError>) {
+               typed = RDFInternal::BookRHist1DInferred(h, columnList, wName, true,
+                                                        RDFInternal::UpcastNode(fProxiedPtr), *fLoopManager,
+                                                        fColRegister);
+            } else if constexpr (std::is_same_v<BinContentType, double>) {
+               typed = RDFInternal::BookRHist1DInferred(h, columnList, wName, true,
+                                                        RDFInternal::UpcastNode(fProxiedPtr), *fLoopManager,
+                                                        fColRegister);
+            } else if constexpr (std::is_same_v<BinContentType, float>) {
+               typed = RDFInternal::BookRHist1DInferred(h, columnList, wName, true,
+                                                        RDFInternal::UpcastNode(fProxiedPtr), *fLoopManager,
+                                                        fColRegister);
             }
-            const bool xKnown =
-               colId != nullptr && (*colId == typeid(float) || *colId == typeid(double) || *colId == typeid(int) ||
-                                   *colId == typeid(ROOT::VecOps::RVec<float>));
-            if (xKnown && wId != nullptr && (*wId == typeid(float) || *wId == typeid(double))) {
-               auto bookTyped = [&](auto wTag) -> RResultPtr<ROOT::Experimental::RHist<BinContentType>> {
-                  using W = typename decltype(wTag)::type;
-                  if (*colId == typeid(float))
-                     return Hist<float, W>(h, columnList, wName);
-                  if (*colId == typeid(double))
-                     return Hist<double, W>(h, columnList, wName);
-                  if (*colId == typeid(int))
-                     return Hist<int, W>(h, columnList, wName);
-                  return Hist<ROOT::VecOps::RVec<float>, W>(h, columnList, wName);
-               };
-               if (*wId == typeid(float))
-                  return bookTyped(RDFInternal::RTypeTag<float>{});
-               return bookTyped(RDFInternal::RTypeTag<double>{});
-            }
+            if (typed.has_value())
+               return *typed;
          }
       }
+#endif
 
       return CreateAction<RDFInternal::ActionTags::HistWithWeight, ColumnType, ColumnTypes...>(
          columnListWithWeights, h, h, fProxiedPtr, columnListWithWeights.size());
@@ -4313,75 +4189,7 @@ public:
    // End of the doxygen group for user-defined actions
 
 private:
-   ////////////////////////////////////////////////////////////////////////////
-   /// \brief Book a compiled Define (or Redefine) copying the value of the column named by `expression` rather
-   /// than jitting it, if `expression` is just the name of a column of one of a few simple types.
-   /// Return an empty std::optional otherwise, in which case the caller will jit the expression.
-   /// The resulting column is equivalent to the jitted one: its values are copies of the source column values and
-   /// its type is the type of the source column (only simple types whose type name round-trips through RTTI are
-   /// accepted, so that the typed Define reports exactly the same type name as the jitted one).
-   std::optional<RInterface<Proxied>> BookCopyDefineIfPossible(std::string_view name, std::string_view expression,
-                                                              bool redefine)
-   {
-      // cheap syntactic pre-filter: the expression must look like a column name (e.g. "pt", "fr.pt", "#jets")
-      auto isNameChar = [](char c, bool first) {
-         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '#' ||
-                (!first && ((c >= '0' && c <= '9') || c == '.'));
-      };
-      const auto begin = expression.find_first_not_of(" \t\n\r");
-      if (begin == std::string_view::npos)
-         return std::nullopt;
-      const std::string_view trimmed = expression.substr(begin, expression.find_last_not_of(" \t\n\r") - begin + 1);
-      for (auto i = 0u; i < trimmed.size(); ++i)
-         if (!isNameChar(trimmed[i], i == 0) || (trimmed[i] == '.' && (i == 0 || i + 1 == trimmed.size())))
-            return std::nullopt;
-      const std::string srcCol(trimmed);
-
-      std::string srcTypeName;
-      try {
-         srcTypeName = GetColumnType(srcCol);
-         // Only take the fast path if the typed Define would report exactly the same type name as the jitted one
-         // (e.g. skip column types whose name is a typedef spelling that does not round-trip through RTTI)
-         if (RDFInternal::TypeID2TypeName(RDFInternal::TypeName2TypeID(srcTypeName)) != srcTypeName)
-            return std::nullopt;
-      } catch (const std::exception &) {
-         // not a column, or type unknown to the interpreter: fall back to jitting, which raises the proper error if any
-         return std::nullopt;
-      }
-
-      auto book = [&](auto xTag) -> std::optional<RInterface<Proxied>> {
-         using X = typename decltype(xTag)::type;
-         auto copy = [](const X &v) -> X { return v; };
-         return redefine ? Redefine(name, copy, ColumnNames_t{srcCol}) : Define(name, copy, ColumnNames_t{srcCol});
-      };
-
-      const auto &srcId = RDFInternal::TypeName2TypeID(srcTypeName);
-      if (srcId == typeid(bool))
-         return book(RDFInternal::RTypeTag<bool>{});
-      if (srcId == typeid(int))
-         return book(RDFInternal::RTypeTag<int>{});
-      if (srcId == typeid(unsigned int))
-         return book(RDFInternal::RTypeTag<unsigned int>{});
-      if (srcId == typeid(Long64_t))
-         return book(RDFInternal::RTypeTag<Long64_t>{});
-      if (srcId == typeid(ULong64_t))
-         return book(RDFInternal::RTypeTag<ULong64_t>{});
-      if (srcId == typeid(float))
-         return book(RDFInternal::RTypeTag<float>{});
-      if (srcId == typeid(double))
-         return book(RDFInternal::RTypeTag<double>{});
-      if (srcId == typeid(ROOT::VecOps::RVec<bool>))
-         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<bool>>{});
-      if (srcId == typeid(ROOT::VecOps::RVec<int>))
-         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<int>>{});
-      if (srcId == typeid(ROOT::VecOps::RVec<float>))
-         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<float>>{});
-      if (srcId == typeid(ROOT::VecOps::RVec<double>))
-         return book(RDFInternal::RTypeTag<ROOT::VecOps::RVec<double>>{});
-
-      return std::nullopt;
-   }
-
+private:
    template <typename F, typename DefineType, typename RetType = typename TTraits::CallableTraits<F>::ret_type>
    std::enable_if_t<std::is_default_constructible<RetType>::value, RInterface<Proxied>>
    DefineImpl(std::string_view name, F &&expression, const ColumnNames_t &columns, const std::string &where)

@@ -14,6 +14,9 @@
 #include <ROOT/RDF/RAction.hxx>
 #include <ROOT/RDF/RActionSnapshot.hxx>
 #include <ROOT/RDF/ActionHelpers.hxx> // for BuildAction
+#ifdef R__HAS_ROOT7
+#include <ROOT/RBinWithError.hxx>
+#endif
 #include <ROOT/RDF/SnapshotHelpers.hxx>
 #include <ROOT/RDF/RActionCustomLoader.hxx>
 #include <ROOT/RDF/CustomLoaderHelpers.hxx>
@@ -27,6 +30,7 @@
 #include <ROOT/RDF/RJittedFilter.hxx>
 #include <ROOT/RDF/RJittedVariation.hxx>
 #include <ROOT/RDF/RLoopManager.hxx>
+#include <ROOT/RResultPtr.hxx>
 #include <optional>
 #include <string_view>
 #include <ROOT/RDF/RVariation.hxx>
@@ -480,6 +484,16 @@ std::shared_ptr<RJittedFilter> BookFilterJit(std::shared_ptr<RNodeBase> prevNode
 std::shared_ptr<RJittedDefine> BookDefineJit(std::string_view name, std::string_view expression, RLoopManager &lm,
                                              RDataSource *ds, const RColumnRegister &colRegister);
 
+/// Book a Define/Redefine with a string expression (including the non-jitted fast paths) and return the
+/// new column register. Implemented out-of-line so that Python does not have to JIT-compile these paths.
+RColumnRegister BookDefineString(std::string_view name, std::string_view expression, RColumnRegister &colRegister,
+                                 RLoopManager &lm, RDataSource *ds);
+RColumnRegister BookRedefineString(std::string_view name, std::string_view expression, RColumnRegister &colRegister,
+                                   RLoopManager &lm, RDataSource *ds);
+RColumnRegister BookDefineFuncString(std::string_view name, std::string_view funcName,
+                                     const ColumnNames_t &columns, RColumnRegister &colRegister, RLoopManager &lm,
+                                     RDataSource *ds);
+
 /// Book a Define whose expression is a call to the named C++ function with the given columns as
 /// arguments. Avoids jitting a wrapper expression when the function can be resolved from
 /// interpreter metadata; falls back to BookDefineJit on the equivalent `funcName(columns...)`
@@ -574,6 +588,30 @@ std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
 BookSimpleFilter(const RSimpleFilterExpr &expr, const std::string &colTypeName, const RColumnRegister &colRegister,
                  std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, std::string_view name,
                  ROOT::Detail::RDF::RLoopManager &lm);
+
+/// Book Filter(expression, name) including the non-jitted simple-expression fast path.
+std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
+BookFilterString(std::string_view expression, std::string_view name,
+                 std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, const RColumnRegister &colRegister,
+                 RLoopManager &lm, RDataSource *ds);
+
+#ifdef R__HAS_ROOT7
+/// Book a 1D inferred-type RHist action without jitting when the column types are known, implemented
+/// out-of-line (the fast paths otherwise get JIT-compiled by Python/Cling on first call).
+std::optional<RResultPtr<ROOT::Experimental::RHist<ROOT::Experimental::RBinWithError>>>
+BookRHist1DInferred(std::shared_ptr<ROOT::Experimental::RHist<ROOT::Experimental::RBinWithError>> h,
+                    const ColumnNames_t &columnList, std::string_view wName, bool weighted,
+                    std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, RLoopManager &lm,
+                    RColumnRegister &colRegister);
+std::optional<RResultPtr<ROOT::Experimental::RHist<double>>>
+BookRHist1DInferred(std::shared_ptr<ROOT::Experimental::RHist<double>> h, const ColumnNames_t &columnList,
+                    std::string_view wName, bool weighted, std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode,
+                    RLoopManager &lm, RColumnRegister &colRegister);
+std::optional<RResultPtr<ROOT::Experimental::RHist<float>>>
+BookRHist1DInferred(std::shared_ptr<ROOT::Experimental::RHist<float>> h, const ColumnNames_t &columnList,
+                    std::string_view wName, bool weighted, std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode,
+                    RLoopManager &lm, RColumnRegister &colRegister);
+#endif
 
 template <typename T>
 void AddDSColumnsHelper(const std::string &colName, RLoopManager &lm, RDataSource &ds, RColumnRegister &colRegister)

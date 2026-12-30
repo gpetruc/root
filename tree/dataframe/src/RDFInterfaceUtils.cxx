@@ -991,6 +991,201 @@ std::shared_ptr<RJittedDefine> BookDefineFunc(std::string_view name, std::string
    return BookDefineJit(name, expression, lm, ds, colRegister);
 }
 
+
+namespace {
+/// Same logic as RInterfaceBase::GetColumnType, for use from the out-of-line booking helpers.
+std::string GetColumnTypeForBooking(const RColumnRegister &colRegister, RDataSource *ds, std::string_view column)
+{
+   const auto col = colRegister.ResolveAliasFully(column);
+   RDFDetail::RDefineBase *define = colRegister.GetDefine(col);
+   return ColumnName2ColumnTypeName(std::string(col), nullptr, ds, define, /*vector2RVec=*/true);
+}
+
+/// Book a compiled Define (no jitting) with the same bookkeeping as RInterface::DefineImpl.
+template <typename F>
+RColumnRegister BookTypedDefine(std::string_view name, F expression, const ColumnNames_t &columns,
+                                RColumnRegister &colRegister, RLoopManager &lm, RDataSource *ds)
+{
+   using ArgTypes_t = typename ROOT::TypeTraits::CallableTraits<F>::arg_types;
+   using RetType = typename ROOT::TypeTraits::CallableTraits<F>::ret_type;
+   constexpr auto nColumns = ArgTypes_t::list_size;
+
+   const auto validColumnNames = GetValidatedColumnNames(lm, nColumns, columns, colRegister, ds);
+   if (ds)
+      AddDSColumns(validColumnNames, lm, *ds, ArgTypes_t{}, colRegister);
+
+   auto retTypeName = TypeID2TypeName(typeid(RetType));
+   if (retTypeName.empty())
+      retTypeName = "CLING_UNKNOWN_TYPE_" + DemangleTypeIdName(typeid(RetType));
+
+   using NewCol_t = ROOT::Detail::RDF::RDefine<F, ROOT::Detail::RDF::ExtraArgsForDefine::None>;
+   auto newColumn = std::make_shared<NewCol_t>(name, retTypeName, std::move(expression), validColumnNames,
+                                               colRegister, lm);
+   RColumnRegister newCols(colRegister);
+   newCols.AddDefine(std::move(newColumn));
+   return newCols;
+}
+
+/// Book a copy Define/Redefine if `expression` is just the name of a column of a simple type.
+std::optional<RColumnRegister> BookCopyDefineIfPossible(std::string_view name, std::string_view expression,
+                                                        RColumnRegister &colRegister, RLoopManager &lm,
+                                                        RDataSource *ds)
+{
+   auto isNameChar = [](char c, bool first) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '#' ||
+             (!first && ((c >= '0' && c <= '9') || c == '.'));
+   };
+   const auto begin = expression.find_first_not_of(" \t\n\r");
+   if (begin == std::string_view::npos)
+      return std::nullopt;
+   const std::string_view trimmed = expression.substr(begin, expression.find_last_not_of(" \t\n\r") - begin + 1);
+   for (auto i = 0u; i < trimmed.size(); ++i)
+      if (!isNameChar(trimmed[i], i == 0) || (trimmed[i] == '.' && (i == 0 || i + 1 == trimmed.size())))
+         return std::nullopt;
+   const std::string srcCol(trimmed);
+
+   std::string srcTypeName;
+   try {
+      srcTypeName = GetColumnTypeForBooking(colRegister, ds, srcCol);
+      if (TypeID2TypeName(TypeName2TypeID(srcTypeName)) != srcTypeName)
+         return std::nullopt;
+   } catch (const std::exception &) {
+      return std::nullopt;
+   }
+
+   auto book = [&](auto xTag) -> std::optional<RColumnRegister> {
+      using X = typename decltype(xTag)::type;
+      auto copy = [](const X &v) -> X { return v; };
+      return BookTypedDefine(name, copy, ColumnNames_t{srcCol}, colRegister, lm, ds);
+   };
+
+   const auto &srcId = TypeName2TypeID(srcTypeName);
+   if (srcId == typeid(bool))
+      return book(RTypeTag<bool>{});
+   if (srcId == typeid(int))
+      return book(RTypeTag<int>{});
+   if (srcId == typeid(unsigned int))
+      return book(RTypeTag<unsigned int>{});
+   if (srcId == typeid(Long64_t))
+      return book(RTypeTag<Long64_t>{});
+   if (srcId == typeid(ULong64_t))
+      return book(RTypeTag<ULong64_t>{});
+   if (srcId == typeid(float))
+      return book(RTypeTag<float>{});
+   if (srcId == typeid(double))
+      return book(RTypeTag<double>{});
+   if (srcId == typeid(ROOT::VecOps::RVec<bool>))
+      return book(RTypeTag<ROOT::VecOps::RVec<bool>>{});
+   if (srcId == typeid(ROOT::VecOps::RVec<int>))
+      return book(RTypeTag<ROOT::VecOps::RVec<int>>{});
+   if (srcId == typeid(ROOT::VecOps::RVec<float>))
+      return book(RTypeTag<ROOT::VecOps::RVec<float>>{});
+   if (srcId == typeid(ROOT::VecOps::RVec<double>))
+      return book(RTypeTag<ROOT::VecOps::RVec<double>>{});
+   return std::nullopt;
+}
+} // namespace
+
+RColumnRegister BookDefineString(std::string_view name, std::string_view expression, RColumnRegister &colRegister,
+                                 RLoopManager &lm, RDataSource *ds)
+{
+   constexpr auto where = "Define";
+   CheckValidCppVarName(name, where);
+   CheckForRedefinition(where, name, colRegister, ds ? ds->GetColumnNames() : ColumnNames_t{});
+
+   if (const auto literal = ParseNumericLiteral(expression)) {
+      if (literal->isInt) {
+         if (literal->i >= std::numeric_limits<int>::min() && literal->i <= std::numeric_limits<int>::max()) {
+            const int value = static_cast<int>(literal->i);
+            return BookTypedDefine(name, [value]() -> int { return value; }, {}, colRegister, lm, ds);
+         }
+      } else {
+         const double value = literal->d;
+         return BookTypedDefine(name, [value]() -> double { return value; }, {}, colRegister, lm, ds);
+      }
+   }
+
+   if (const auto access = ParseRVecAccess(expression)) {
+      const std::type_info *vecId = nullptr, *idxId = nullptr;
+      try {
+         vecId = &TypeName2TypeID(GetColumnTypeForBooking(colRegister, ds, access->vecCol));
+         if (!access->idxIsLiteral)
+            idxId = &TypeName2TypeID(GetColumnTypeForBooking(colRegister, ds, access->idx));
+      } catch (const std::exception &) {
+         // fall back to jitting
+      }
+      auto bookTyped = [&](auto xTag) -> std::optional<RColumnRegister> {
+         using X = typename decltype(xTag)::type;
+         if (access->idxIsLiteral) {
+            if (access->idxValue < std::numeric_limits<int>::min() ||
+                access->idxValue > std::numeric_limits<int>::max())
+               return std::nullopt;
+            const int idx = static_cast<int>(access->idxValue);
+            auto fn = [idx](const ROOT::VecOps::RVec<X> &v) -> X { return v[idx]; };
+            return BookTypedDefine(name, fn, {access->vecCol}, colRegister, lm, ds);
+         }
+         if (idxId != nullptr && *idxId == typeid(int)) {
+            auto fn = [](const ROOT::VecOps::RVec<X> &v, const int &i) -> X { return v[i]; };
+            return BookTypedDefine(name, fn, {access->vecCol, access->idx}, colRegister, lm, ds);
+         }
+         if (idxId != nullptr && *idxId == typeid(ROOT::VecOps::RVec<int>)) {
+            auto fn = [](const ROOT::VecOps::RVec<X> &v, const ROOT::VecOps::RVec<int> &m) -> ROOT::VecOps::RVec<X> {
+               return v[m];
+            };
+            return BookTypedDefine(name, fn, {access->vecCol, access->idx}, colRegister, lm, ds);
+         }
+         return std::nullopt;
+      };
+      std::optional<RColumnRegister> typed;
+      if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<float>))
+         typed = bookTyped(RTypeTag<float>{});
+      else if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<double>))
+         typed = bookTyped(RTypeTag<double>{});
+      else if (vecId != nullptr && *vecId == typeid(ROOT::VecOps::RVec<int>))
+         typed = bookTyped(RTypeTag<int>{});
+      if (typed.has_value())
+         return *typed;
+   }
+
+   if (auto copyDefine = BookCopyDefineIfPossible(name, expression, colRegister, lm, ds))
+      return *copyDefine;
+
+   auto jittedDefine = BookDefineJit(name, expression, lm, ds, colRegister);
+   RColumnRegister newCols(colRegister);
+   newCols.AddDefine(std::move(jittedDefine));
+   return newCols;
+}
+
+RColumnRegister BookRedefineString(std::string_view name, std::string_view expression, RColumnRegister &colRegister,
+                                   RLoopManager &lm, RDataSource *ds)
+{
+   constexpr auto where = "Redefine";
+   CheckValidCppVarName(name, where);
+   CheckForDefinition(where, name, colRegister, ds ? ds->GetColumnNames() : ColumnNames_t{});
+   CheckForNoVariations(where, name, colRegister);
+
+   if (auto copyDefine = BookCopyDefineIfPossible(name, expression, colRegister, lm, ds))
+      return *copyDefine;
+
+   auto jittedDefine = BookDefineJit(name, expression, lm, ds, colRegister);
+   RColumnRegister newCols(colRegister);
+   newCols.AddDefine(std::move(jittedDefine));
+   return newCols;
+}
+
+RColumnRegister BookDefineFuncString(std::string_view name, std::string_view funcName,
+                                     const ColumnNames_t &columns, RColumnRegister &colRegister, RLoopManager &lm,
+                                     RDataSource *ds)
+{
+   constexpr auto where = "Define";
+   CheckValidCppVarName(name, where);
+   CheckForRedefinition(where, name, colRegister, ds ? ds->GetColumnNames() : ColumnNames_t{});
+   auto jittedDefine = BookDefineFunc(name, funcName, columns, lm, ds, colRegister);
+   RColumnRegister newCols(colRegister);
+   newCols.AddDefine(std::move(jittedDefine));
+   return newCols;
+}
+
 /// Book the jitting of a DefinePerSample call
 std::shared_ptr<RJittedDefine> BookDefinePerSampleJit(std::string_view name, std::string_view expression,
                                                       RLoopManager &lm, const RColumnRegister &colRegister)
@@ -1479,6 +1674,25 @@ BookSimpleFilter(const RSimpleFilterExpr &e, const std::string &colTypeName, con
    return nullptr;
 }
 
+std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
+BookFilterString(std::string_view expression, std::string_view name,
+                 std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, const RColumnRegister &colRegister,
+                 RLoopManager &lm, RDataSource *ds)
+{
+   if (const auto simpleExpr = ParseSimpleFilterExpr(expression)) {
+      std::shared_ptr<ROOT::Detail::RDF::RJittedFilter> typedFilter;
+      try {
+         const auto colType = GetColumnTypeForBooking(colRegister, ds, simpleExpr->col);
+         typedFilter = BookSimpleFilter(*simpleExpr, colType, colRegister, prevNode, name, lm);
+      } catch (const std::exception &) {
+         // unknown column or type: fall back to jitting
+      }
+      if (typedFilter)
+         return typedFilter;
+   }
+   return BookFilterJit(prevNode, name, expression, colRegister, nullptr, ds);
+}
+
 void CheckForDuplicateSnapshotColumns(const ColumnNames_t &cols)
 {
    std::unordered_set<std::string> uniqueCols;
@@ -1611,6 +1825,125 @@ void RemoveRNTupleSubfields(ColumnNames_t &columnNames)
                                     }),
                      columnNames.end());
 }
+
+#ifdef R__HAS_ROOT7
+namespace {
+enum class RHistColKind { None, Float, Double, Int, RVecFloat };
+
+RHistColKind ClassifyRHistColumn(const RColumnRegister &colRegister, RDataSource *ds, std::string_view column,
+                                 const std::type_info *&id)
+{
+   id = nullptr;
+   try {
+      id = &TypeName2TypeID(GetColumnTypeForBooking(colRegister, ds, column));
+   } catch (const std::exception &) {
+      return RHistColKind::None;
+   }
+   if (*id == typeid(float))
+      return RHistColKind::Float;
+   if (*id == typeid(double))
+      return RHistColKind::Double;
+   if (*id == typeid(int))
+      return RHistColKind::Int;
+   if (*id == typeid(ROOT::VecOps::RVec<float>))
+      return RHistColKind::RVecFloat;
+   return RHistColKind::None;
+}
+
+template <typename BinContentType>
+std::optional<RResultPtr<ROOT::Experimental::RHist<BinContentType>>>
+BookRHist1DInferredImpl(std::shared_ptr<ROOT::Experimental::RHist<BinContentType>> h, const ColumnNames_t &columnList,
+                        std::string_view wName, bool weighted, std::shared_ptr<RDFDetail::RNodeBase> prevNode,
+                        RLoopManager &lm, RColumnRegister &colRegister)
+{
+   if (columnList.size() != 1)
+      return std::nullopt;
+   auto *ds = lm.GetDataSource();
+   const std::type_info *colId = nullptr;
+   const auto xKind = ClassifyRHistColumn(colRegister, ds, columnList.front(), colId);
+   if (xKind == RHistColKind::None)
+      return std::nullopt;
+
+   enum class WKind { None, Float, Double };
+   WKind wKind = WKind::None;
+   if (weighted) {
+      const std::type_info *wId = nullptr;
+      const auto wClass = ClassifyRHistColumn(colRegister, ds, wName, wId);
+      if (wClass == RHistColKind::Float)
+         wKind = WKind::Float;
+      else if (wClass == RHistColKind::Double)
+         wKind = WKind::Double;
+      else
+         return std::nullopt;
+   }
+
+   auto book = [&](auto xTag, auto wTag) -> RResultPtr<ROOT::Experimental::RHist<BinContentType>> {
+      using X = typename decltype(xTag)::type;
+      using W = typename decltype(wTag)::type;
+      ColumnNames_t cols = columnList;
+      if (weighted)
+         cols.push_back(std::string(wName));
+      const auto nCols = weighted ? 2u : 1u;
+      const auto valid = GetValidatedColumnNames(lm, nCols, cols, colRegister, ds);
+      if (ds) {
+         if (weighted)
+            AddDSColumns(valid, lm, *ds, ROOT::TypeTraits::TypeList<X, W>{}, colRegister);
+         else
+            AddDSColumns(valid, lm, *ds, ROOT::TypeTraits::TypeList<X>{}, colRegister);
+      }
+      const auto nSlots = lm.GetNSlots();
+      if (weighted) {
+         auto action = BuildAction<X, W>(valid, h, nSlots, prevNode, ActionTags::HistWithWeight{}, colRegister);
+         return MakeResultPtr(h, lm, std::move(action));
+      } else {
+         auto action = BuildAction<X>(valid, h, nSlots, prevNode, ActionTags::Hist{}, colRegister);
+         return MakeResultPtr(h, lm, std::move(action));
+      }
+   };
+
+   auto bookWithWeight = [&](auto xTag) -> std::optional<RResultPtr<ROOT::Experimental::RHist<BinContentType>>> {
+      if (!weighted)
+         return book(xTag, RTypeTag<double>{});
+      if (wKind == WKind::Float)
+         return book(xTag, RTypeTag<float>{});
+      return book(xTag, RTypeTag<double>{});
+   };
+
+   switch (xKind) {
+   case RHistColKind::Float: return bookWithWeight(RTypeTag<float>{});
+   case RHistColKind::Double: return bookWithWeight(RTypeTag<double>{});
+   case RHistColKind::Int: return bookWithWeight(RTypeTag<int>{});
+   case RHistColKind::RVecFloat: return bookWithWeight(RTypeTag<ROOT::VecOps::RVec<float>>{});
+   default: return std::nullopt;
+   }
+}
+} // namespace
+
+std::optional<RResultPtr<ROOT::Experimental::RHist<ROOT::Experimental::RBinWithError>>>
+BookRHist1DInferred(std::shared_ptr<ROOT::Experimental::RHist<ROOT::Experimental::RBinWithError>> h,
+                    const ColumnNames_t &columnList, std::string_view wName, bool weighted,
+                    std::shared_ptr<RDFDetail::RNodeBase> prevNode, RLoopManager &lm, RColumnRegister &colRegister)
+{
+   return BookRHist1DInferredImpl(h, columnList, wName, weighted, std::move(prevNode), lm, colRegister);
+}
+
+std::optional<RResultPtr<ROOT::Experimental::RHist<double>>>
+BookRHist1DInferred(std::shared_ptr<ROOT::Experimental::RHist<double>> h, const ColumnNames_t &columnList,
+                    std::string_view wName, bool weighted, std::shared_ptr<RDFDetail::RNodeBase> prevNode,
+                    RLoopManager &lm, RColumnRegister &colRegister)
+{
+   return BookRHist1DInferredImpl(h, columnList, wName, weighted, std::move(prevNode), lm, colRegister);
+}
+
+std::optional<RResultPtr<ROOT::Experimental::RHist<float>>>
+BookRHist1DInferred(std::shared_ptr<ROOT::Experimental::RHist<float>> h, const ColumnNames_t &columnList,
+                    std::string_view wName, bool weighted, std::shared_ptr<RDFDetail::RNodeBase> prevNode,
+                    RLoopManager &lm, RColumnRegister &colRegister)
+{
+   return BookRHist1DInferredImpl(h, columnList, wName, weighted, std::move(prevNode), lm, colRegister);
+}
+#endif
+
 } // namespace RDF
 } // namespace Internal
 } // namespace ROOT

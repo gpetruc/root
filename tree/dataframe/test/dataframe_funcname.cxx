@@ -1,4 +1,5 @@
 #include <ROOT/RDataFrame.hxx>
+#include <ROOT/RDFHelpers.hxx>
 #include <ROOT/RVec.hxx>
 #include <TInterpreter.h>
 
@@ -24,6 +25,10 @@ void DeclareTestFunctions()
    gInterpreter->Declare("double tdfFuncOverload(double x) { return 2 * x; }");
    gInterpreter->Declare("double tdfFuncConst() { return 42.; }");
    gInterpreter->Declare("double tdfFuncPair(double a, double b) { return 10 * a + b; }");
+   gInterpreter->Declare("bool tdfPass(double v, double cut) { return v < cut; }");
+   gInterpreter->Declare("ROOT::RVec<float> tdfFuncVary(float x) { return {x * 0.9f, x * 1.1f}; }");
+   gInterpreter->Declare("ROOT::RVec<ROOT::RVec<float>> tdfFuncVary2D(float x, float y) "
+                        "{ return {{x * 0.9f, x * 1.1f}, {y * 0.9f, y * 1.1f}}; }");
    gInterpreter->Declare("ROOT::RVec<float> tdfFuncScaleRVec(const ROOT::RVec<float> &v, float k) "
                         "{ ROOT::RVec<float> r(v.size()); "
                         "for (unsigned int i = 0; i < v.size(); ++i) r[i] = k * v[i]; return r; }");
@@ -120,6 +125,89 @@ TEST(RDFDefineFunc, ArgumentOrder)
    EXPECT_DOUBLE_EQ(*d.Define("p", "tdfFuncPair", {"a", "b"}).Max<double>("p"), 12.);
    EXPECT_DOUBLE_EQ(*d.Define("p", "tdfFuncPair", {"b", "a"}).Max<double>("p"), 21.);
    EXPECT_DOUBLE_EQ(*d.Define("p", "tdfFuncPair(b, a)").Max<double>("p"), 21.);
+}
+
+TEST(RDFDefineFunc, RedefineFuncName)
+{
+   DeclareTestFunctions();
+   ROOT::RDataFrame df(3);
+   auto d = df.Define("a", [] { return 1.; }).Define("b", [] { return 2.; });
+   // the old value of the column is usable as an argument, like in Redefine(name, expression)
+   auto r1 = d.Redefine("a", "tdfFuncSum", {"a", "b"});
+   EXPECT_DOUBLE_EQ(*r1.Max<double>("a"), 3.);
+   EXPECT_DOUBLE_EQ(*d.Max<double>("a"), 1.); // upstream node untouched
+   // the column type can change (float -> double here)
+   auto d2 = d.Define("c", [] { return 1.5f; });
+   auto r2 = d2.Redefine("c", "tdfFuncSum", {"c", "b"});
+   EXPECT_EQ(r2.GetColumnType("c"), std::string("double"));
+   EXPECT_DOUBLE_EQ(*r2.Max<double>("c"), 3.5);
+   // equivalence with the string form
+   auto viaExpr = d.Redefine("a", "tdfFuncSum(a, b)");
+   auto viaFunc = d.Redefine("a", "tdfFuncSum", {"a", "b"});
+   EXPECT_EQ(*viaExpr.Max<double>("a"), *viaFunc.Max<double>("a"));
+   // redefining a column that does not exist fails like the string form
+   EXPECT_THROW(d.Redefine("nope", "tdfFuncSum", {"a", "b"}), std::runtime_error);
+}
+
+TEST(RDFDefineFunc, FilterFuncName)
+{
+   DeclareTestFunctions();
+   ROOT::RDataFrame df(10);
+   auto d = df.Define("e", [](ULong64_t e) { return double(e); }, {"rdfentry_"}).Define("cut", [] { return 5.; });
+   // NOTE: the 3-argument form is required: Filter("f", {"a"}) is ambiguous with Filter(expression, name)
+   auto viaExpr = d.Filter("tdfPass(e, cut)");
+   auto viaFunc = d.Filter("tdfPass", {"e", "cut"}, "");
+   EXPECT_EQ(*viaExpr.Count(), 5u);
+   EXPECT_EQ(*viaFunc.Count(), 5u);
+   // named filter, name in the same position as in Filter(expression, name)
+   auto named = d.Filter("tdfPass", {"e", "cut"}, "mycut");
+   EXPECT_EQ(*named.Count(), 5u);
+   const auto rep = *named.Report();
+   EXPECT_NE(rep.begin(), rep.end());
+   EXPECT_EQ(rep.begin()->GetName(), std::string("mycut"));
+   EXPECT_EQ(rep.begin()->GetAll(), 10u);
+   EXPECT_EQ(rep.begin()->GetPass(), 5u);
+   // a function that does not return bool fails like Filter("tdfFuncSum(e, cut)")
+   EXPECT_THROW(d.Filter("tdfFuncSum", {"e", "cut"}, ""), std::runtime_error);
+   EXPECT_THROW(d.Filter("tdfPass(e, cut)", {"e", "cut"}, ""), std::runtime_error); // not a function name
+}
+
+TEST(RDFDefineFunc, VaryFuncName)
+{
+   using namespace ROOT::RDF::Experimental;
+   DeclareTestFunctions();
+   ROOT::RDataFrame df(4);
+   auto d = df.Define("x", [](ULong64_t e) { return 10.f + e; }, {"rdfentry_"});
+   auto viaExpr = d.Vary("x", "tdfFuncVary(x)", {"down", "up"}, "xsyst");
+   auto viaFunc = d.Vary("x", "tdfFuncVary", {"x"}, {"down", "up"}, "xsyst");
+
+   auto h = VariationsFor(viaFunc.Max<float>("x"));
+   EXPECT_FLOAT_EQ(h["nominal"], 13.f);
+   EXPECT_FLOAT_EQ(h["xsyst:down"], 13.f * 0.9f);
+   EXPECT_FLOAT_EQ(h["xsyst:up"], 13.f * 1.1f);
+   // same values as the string-expression form
+   auto hExpr = VariationsFor(viaExpr.Max<float>("x"));
+   EXPECT_FLOAT_EQ(hExpr["xsyst:down"], h["xsyst:down"]);
+   EXPECT_FLOAT_EQ(hExpr["xsyst:up"], h["xsyst:up"]);
+   // auto-generated tags
+   auto hNum = VariationsFor(d.Vary("x", "tdfFuncVary", {"x"}, 2).Max<float>("x"));
+   EXPECT_FLOAT_EQ(hNum["x:0"], 13.f * 0.9f);
+   EXPECT_FLOAT_EQ(hNum["x:1"], 13.f * 1.1f);
+
+   // multiple columns varied in lockstep
+   auto d2 = d.Define("y", [] { return 1.f; });
+   auto viaExpr2 = d2.Vary({"x", "y"}, "tdfFuncVary2D(x, y)", {"down", "up"}, "xysyst");
+   auto viaFunc2 = d2.Vary({"x", "y"}, "tdfFuncVary2D", {"x", "y"}, {"down", "up"}, "xysyst");
+   auto h2 = VariationsFor(viaFunc2.Max<float>("y"));
+   auto h2Expr = VariationsFor(viaExpr2.Max<float>("y"));
+   EXPECT_FLOAT_EQ(h2["xysyst:down"], 1.f * 0.9f);
+   EXPECT_FLOAT_EQ(h2["xysyst:up"], 1.f * 1.1f);
+   EXPECT_FLOAT_EQ(h2Expr["xysyst:down"], h2["xysyst:down"]);
+
+   // a function that does not return an RVec fails like the string form
+   EXPECT_THROW(d.Vary("x", "tdfFuncSum", {"x", "x"}, {"down", "up"}, "bad"), std::runtime_error);
+   // expressions are rejected by this overload
+   EXPECT_THROW(d.Vary("x", "tdfFuncVary(x)", {"x"}, {"down", "up"}, "bad"), std::runtime_error);
 }
 
 TEST(RDFDefineFunc, UnknownFunctionFallsBackToJitting)

@@ -26,8 +26,10 @@
 #include <TClassEdit.h>
 #include <TDataType.h>
 #include <TError.h>
+#include <TFunction.h>
 #include <TInterpreter.h>
 #include <TLeaf.h>
+#include <TMethodArg.h>
 #include <TObjArray.h>
 #include <TPRegexp.h>
 #include <TROOT.h>
@@ -460,19 +462,26 @@ std::string WrapperParamDecl(const std::string &colType, const std::string &varN
    return IsFundamentalTypeName(colType) ? "const " + colType + " " + varName : colType + " &" + varName;
 }
 
-/// Whether calling a function that takes `paramType` with an argument of column type `colType`
-/// behaves like the equivalent jitted expression: same type, or a built-in conversion between
-/// fundamental types. Any other implicit conversion might select a different overload than the
-/// jitted call would, so those cases are left to the jitted expression path.
-bool ParamMatchesColumn(const std::string &paramType, const std::string &colType)
+/// How a function parameter type compares to the corresponding column type.
+enum class ArgMatch { None, Convertible, Exact };
+
+/// Calling a function that takes `paramType` with an argument of column type `colType` behaves like
+/// the equivalent jitted expression if the types are the same (up to cv-qualifiers, references,
+/// pointers and typedef spellings) or if a built-in conversion between fundamental types applies.
+/// Any other implicit conversion might select a different overload than the jitted call would, so
+/// those cases are left to the jitted expression path.
+ArgMatch MatchArgToColumn(const std::string &paramType, const std::string &colType)
 {
    if (NormalizeTypeName(paramType) == NormalizeTypeName(colType))
-      return true;
+      return ArgMatch::Exact;
    try {
-      return ROOT::Internal::RDF::TypeName2TypeID(paramType) == ROOT::Internal::RDF::TypeName2TypeID(colType);
+      if (ROOT::Internal::RDF::TypeName2TypeID(paramType) == ROOT::Internal::RDF::TypeName2TypeID(colType))
+         return ArgMatch::Exact;
    } catch (const std::exception &) {
    }
-   return IsFundamentalTypeName(paramType) && IsFundamentalTypeName(colType);
+   if (IsFundamentalTypeName(paramType) && IsFundamentalTypeName(colType))
+      return ArgMatch::Convertible;
+   return ArgMatch::None;
 }
 
 /// The pieces of information needed to book a Define that calls a known C++ function without
@@ -511,60 +520,71 @@ bool TryResolveFuncCall(const std::string &funcName, const ColumnNames_t &colTyp
    // The interpreter lookups happen outside sCacheMutex: they take their own locks internally and
    // can be slow the first time (e.g. autoloading). Concurrent lookups of the same function might
    // duplicate the work, which is harmless.
+   //
+   // Enumerate the overloads of the function and select the ones a call `funcName(colTypes...)`
+   // would pick: exactly one argument per column (no default arguments), each matching the column
+   // either exactly or via a built-in conversion. If the best candidates are not unique, the call is
+   // ambiguous or otherwise not equivalent to the jitted expression: bail out and let the caller
+   // fall back to jitting, which performs the real C++ overload resolution.
+   TIter next(gROOT->GetListOfGlobalFunctions(/*load=*/true));
+   const TFunction *best = nullptr;
+   std::vector<std::string> bestParamTypes;
+   int bestRank = 0; // 1 = some built-in conversion, 2 = all arguments match exactly
+   int nBest = 0;
+   while (auto *func = static_cast<TFunction *>(next())) {
+      if (funcName != func->GetName())
+         continue;
+      auto *args = func->GetListOfMethodArgs();
+      if (args->GetSize() != static_cast<int>(colTypes.size()) || func->GetNargsOpt() != 0) {
+         // not a plain call with one argument per column: leave it to the jitted expression path
+         continue;
+      }
+      std::vector<std::string> paramTypes;
+      TIter nextArg(args);
+      while (auto *arg = static_cast<TMethodArg *>(nextArg()))
+         paramTypes.emplace_back(arg->GetFullTypeName());
+      if (paramTypes.size() != colTypes.size())
+         continue;
+
+      int rank = 2;
+      for (auto i = 0u; i < colTypes.size(); ++i) {
+         const auto match = MatchArgToColumn(paramTypes[i], colTypes[i]);
+         if (match == ArgMatch::None) {
+            rank = 0;
+            break;
+         }
+         if (match == ArgMatch::Convertible)
+            rank = 1;
+      }
+      if (rank == 0)
+         continue;
+      if (rank > bestRank) {
+         bestRank = rank;
+         best = func;
+         bestParamTypes = std::move(paramTypes);
+         nBest = 1;
+      } else if (rank == bestRank) {
+         ++nBest;
+      }
+   }
+
+   if (bestRank == 0 || nBest != 1)
+      return false;
+
    RFuncCallInfo result;
-   auto declId =
-      gInterpreter->GetFunctionWithPrototype(nullptr, funcName.c_str(), proto.c_str(), false, ROOT::kConversionMatch);
-   if (!declId)
-      return false;
-
-   auto *minfo = gInterpreter->MethodInfo_Factory(declId);
-   // Only plain calls with exactly one argument per column are handled here: functions with default
-   // arguments called with fewer arguments are left to the jitted expression path.
-   if (gInterpreter->MethodInfo_NArg(minfo) != static_cast<int>(colTypes.size()) ||
-       gInterpreter->MethodInfo_NDefaultArg(minfo) != 0) {
-      gInterpreter->MethodInfo_Delete(minfo);
-      return false;
-   }
-
-   const char *retTypeName = gInterpreter->MethodInfo_TypeName(minfo);
-   if (!retTypeName) {
-      gInterpreter->MethodInfo_Delete(minfo);
-      return false;
-   }
-   result.fRetTypeName = retTypeName;
+   result.fRetTypeName = best->GetReturnTypeName();
    // Types that would make the jitted wrapper or the column value invalid are left to the
    // jitted expression path (which fails with its usual, more informative error messages).
    if (result.fRetTypeName.find('&') != std::string::npos || result.fRetTypeName.find('*') != std::string::npos ||
        NormalizeTypeName(result.fRetTypeName) == "void" ||
-       NormalizeTypeName(result.fRetTypeName).find("auto") != std::string::npos) {
-      gInterpreter->MethodInfo_Delete(minfo);
+       NormalizeTypeName(result.fRetTypeName).find("auto") != std::string::npos)
       return false;
-   }
+   result.fParamTypeNames = std::move(bestParamTypes);
 
-   bool argsOk = true;
-   auto *argi = gInterpreter->MethodArgInfo_Factory(minfo);
-   while (gInterpreter->MethodArgInfo_Next(argi)) {
-      const char *argTypeName = gInterpreter->MethodArgInfo_TypeName(argi);
-      if (!argTypeName) {
-         argsOk = false;
-         break;
-      }
-      result.fParamTypeNames.emplace_back(argTypeName);
-   }
-   gInterpreter->MethodArgInfo_Delete(argi);
-   argsOk = argsOk && result.fParamTypeNames.size() == colTypes.size();
-
-   const char *mangledName = argsOk ? gInterpreter->MethodInfo_GetMangledName(minfo) : nullptr;
+   const char *mangledName = best->GetMangledName();
    result.fAddress = mangledName ? gInterpreter->FindSym(mangledName) : nullptr;
-   gInterpreter->MethodInfo_Delete(minfo);
-
    if (!result.fAddress)
       return false;
-
-   for (auto i = 0u; i < colTypes.size(); ++i) {
-      if (!ParamMatchesColumn(result.fParamTypeNames[i], colTypes[i]))
-         return false;
-   }
 
    R__LOG_DEBUG(10, ROOT::Detail::RDF::RDFLogChannel())
       << "RDataFrame: Define \"" << funcName << "\" resolved to a compiled function (" << result.fRetTypeName
@@ -575,6 +595,54 @@ bool TryResolveFuncCall(const std::string &funcName, const ColumnNames_t &colTyp
    }
    info = result;
    return true;
+}
+
+/// The jitted wrapper lambda that calls the function at `info.fAddress` with the column values as
+/// arguments: same parameter spellings and call conversions as the wrapper function that
+/// BuildFunctionString generates for the equivalent jitted expression. `fnPtrType` is set to the
+/// matching function-pointer type, to cast the runtime address back to a callable.
+std::string FuncWrapperLambda(const RFuncCallInfo &info, const ColumnNames_t &colTypes, std::string &fnPtrType)
+{
+   std::string lambdaParams, callArgs, fnPtrParams;
+   for (auto i = 0u; i < colTypes.size(); ++i) {
+      if (i > 0) {
+         lambdaParams += ", ";
+         callArgs += ", ";
+         fnPtrParams += ", ";
+      }
+      lambdaParams += WrapperParamDecl(colTypes[i], "var" + std::to_string(i));
+      callArgs += "var" + std::to_string(i);
+      fnPtrParams += info.fParamTypeNames[i];
+   }
+   fnPtrType = info.fRetTypeName + "(*)(" + fnPtrParams + ")";
+   return "[fn](" + lambdaParams + ") -> " + info.fRetTypeName + " { return fn(" + callArgs + "); }";
+}
+
+/// The expression `funcName(col0, col1, ...)`, i.e. the jitted equivalent of the funcName overloads.
+std::string MakeFuncCallExpression(std::string_view funcName, const ColumnNames_t &colNames)
+{
+   std::string expression(funcName);
+   expression += '(';
+   for (auto i = 0u; i < colNames.size(); ++i) {
+      if (i > 0)
+         expression += ", ";
+      expression += colNames[i];
+   }
+   expression += ')';
+   return expression;
+}
+
+bool IsBoolTypeName(const std::string &name)
+{
+   const auto normalized = NormalizeTypeName(name);
+   return normalized == "bool" || normalized == "Bool_t";
+}
+
+bool IsRVecTypeName(const std::string &name)
+{
+   const auto normalized = NormalizeTypeName(name);
+   return normalized.rfind("RVec<", 0) == 0 || normalized.rfind("ROOT::RVec<", 0) == 0 ||
+          normalized.rfind("ROOT::VecOps::RVec<", 0) == 0;
 }
 
 } // anonymous namespace
@@ -934,10 +1002,10 @@ std::shared_ptr<RJittedDefine> BookDefineFunc(std::string_view name, std::string
                                               const RColumnRegister &colRegister)
 {
    if (!IsCppFunctionName(funcName)) {
-      throw std::runtime_error("RDataFrame::Define: \"" + std::string(funcName) +
-                               "\" is not a valid C++ function name. This overload takes the name of a function that "
-                               "is called with the given columns as arguments; to define a column from a C++ "
-                               "expression, use Define(name, expression).");
+      throw std::runtime_error("RDataFrame: \"" + std::string(funcName) +
+                               "\" is not a valid C++ function name. The funcName overloads of Define/Redefine take "
+                               "the name of a function that is called with the given columns as arguments; to use a "
+                               "C++ expression instead, call Define(name, expression) or Redefine(name, expression).");
    }
 
    const auto colNames = GetValidatedColumnNames(lm, columns.size(), columns, colRegister, ds);
@@ -945,18 +1013,8 @@ std::shared_ptr<RJittedDefine> BookDefineFunc(std::string_view name, std::string
 
    RFuncCallInfo info;
    if (TryResolveFuncCall(std::string(funcName), colTypes, info)) {
-      std::string lambdaParams, callArgs, fnPtrParams;
-      for (auto i = 0u; i < colTypes.size(); ++i) {
-         if (i > 0) {
-            lambdaParams += ", ";
-            callArgs += ", ";
-            fnPtrParams += ", ";
-         }
-         lambdaParams += WrapperParamDecl(colTypes[i], "var" + std::to_string(i));
-         callArgs += "var" + std::to_string(i);
-         fnPtrParams += info.fParamTypeNames[i];
-      }
-      const auto fnPtrType = info.fRetTypeName + "(*)(" + fnPtrParams + ")";
+      std::string fnPtrType;
+      const auto lambda = FuncWrapperLambda(info, colTypes, fnPtrType);
 
       // The body below only depends on the function signature (the address travels in helperArg),
       // so RegisterJitHelperCall shares one jitted registrator across all functions with the same
@@ -966,7 +1024,7 @@ std::shared_ptr<RJittedDefine> BookDefineFunc(std::string_view name, std::string
          "ROOT::Detail::RDF::RLoopManager &lm, void *jittedDefine, std::shared_ptr<void> *helperArg) {\n"
          "   auto fn = reinterpret_cast<" + fnPtrType + ">((*helperArg).get());\n"
          "   ROOT::Internal::RDF::JitDefineHelper<ROOT::Internal::RDF::DefineTypes::RDefineTag>(\n"
-         "      [fn](" + lambdaParams + ") -> " + info.fRetTypeName + " { return fn(" + callArgs + "); },\n"
+         "      " + lambda + ",\n"
          "      colNames, colRegister, lm, reinterpret_cast<ROOT::Detail::RDF::RJittedDefine *>(jittedDefine));\n}\n";
 
       auto jittedDefine =
@@ -979,16 +1037,7 @@ std::shared_ptr<RJittedDefine> BookDefineFunc(std::string_view name, std::string
 
    // Fallback: book the equivalent string expression on the regular jitted path, e.g. Define("z",
    // "func(a, b)") for Define("z", "func", {"a", "b"}): identical semantics and error messages.
-   std::string expression(funcName);
-   expression += '(';
-   for (auto i = 0u; i < colNames.size(); ++i) {
-      if (i > 0)
-         expression += ", ";
-      expression += colNames[i];
-   }
-   expression += ')';
-
-   return BookDefineJit(name, expression, lm, ds, colRegister);
+   return BookDefineJit(name, MakeFuncCallExpression(funcName, colNames), lm, ds, colRegister);
 }
 
 
@@ -1173,6 +1222,23 @@ RColumnRegister BookRedefineString(std::string_view name, std::string_view expre
    return newCols;
 }
 
+/// Book a Redefine whose expression is a call to the named C++ function with the given columns as
+/// arguments: the same as BookDefineFunc for Define(name, funcName, columns), with the Redefine
+/// name checks and the same fallback to jitting `funcName(columns...)`.
+RColumnRegister BookRedefineFuncString(std::string_view name, std::string_view funcName, const ColumnNames_t &columns,
+                                       RColumnRegister &colRegister, RLoopManager &lm, RDataSource *ds)
+{
+   constexpr auto where = "Redefine";
+   CheckValidCppVarName(name, where);
+   CheckForDefinition(where, name, colRegister, ds ? ds->GetColumnNames() : ColumnNames_t{});
+   CheckForNoVariations(where, name, colRegister);
+
+   auto jittedDefine = BookDefineFunc(name, funcName, columns, lm, ds, colRegister);
+   RColumnRegister newCols(colRegister);
+   newCols.AddDefine(std::move(jittedDefine));
+   return newCols;
+}
+
 RColumnRegister BookDefineFuncString(std::string_view name, std::string_view funcName,
                                      const ColumnNames_t &columns, RColumnRegister &colRegister, RLoopManager &lm,
                                      RDataSource *ds)
@@ -1273,6 +1339,100 @@ BookVariationJit(const std::vector<std::string> &colNames, std::string_view vari
       jittedVariation,
       std::make_shared<std::pair<std::vector<std::string>, std::vector<std::string>>>(colNames, variationTags));
    return jittedVariation;
+}
+
+/// Check the column names, variation tags and variation name of a Vary invocation and throw in
+/// case of errors. Shared by the jitted and the function-call Vary paths.
+void CheckVariationNames(const std::vector<std::string> &colNames, const std::vector<std::string> &variationTags,
+                         std::string_view variationName, const RColumnRegister &colRegister,
+                         const ColumnNames_t &dataSourceColumns)
+{
+   R__ASSERT(!variationTags.empty() && "Must have at least one variation.");
+   R__ASSERT(!colNames.empty() && "Must have at least one varied column.");
+   R__ASSERT(!variationName.empty() && "Must provide a variation name.");
+
+   for (auto &colName : colNames) {
+      CheckValidCppVarName(colName, "Vary");
+      CheckForDefinition("Vary", colName, colRegister, dataSourceColumns);
+   }
+   CheckValidCppVarName(variationName, "Vary");
+
+   // when varying multiple columns, they must be different columns
+   if (colNames.size() > 1) {
+      std::set<std::string> uniqueCols(colNames.begin(), colNames.end());
+      if (uniqueCols.size() != colNames.size())
+         throw std::logic_error("A column name was passed to the same Vary invocation multiple times.");
+   }
+}
+
+/// Book a Vary whose expression is a call to the named C++ function with the given columns as
+/// arguments, i.e. the equivalent of BookVariationJit on the expression `funcName(col0, col1, ...)`
+/// (the function must return an RVec of varied values for a single column, or a RVec of RVecs for
+/// several columns varied in lockstep).
+/// If the function can be resolved from interpreter metadata without code generation, the variation
+/// is booked with a jitted registrator that is shared by all functions with the same signature (the
+/// function address and the varied column names/tags travel as runtime data).
+/// Otherwise this falls back to BookVariationJit on the equivalent string expression.
+RColumnRegister BookVariationFuncString(const std::vector<std::string> &colNames, std::string_view funcName,
+                                        const ColumnNames_t &columns, const std::vector<std::string> &variationTags,
+                                        std::string_view variationName, RColumnRegister &colRegister, RLoopManager &lm,
+                                        RDataSource *ds, bool isSingleColumn)
+{
+   if (!IsCppFunctionName(funcName)) {
+      throw std::runtime_error("RDataFrame::Vary: \"" + std::string(funcName) +
+                               "\" is not a valid C++ function name. This overload takes the name of a function "
+                               "that is called with the given columns as arguments; to vary with a C++ expression, "
+                               "use Vary(colName, expression, variationTags, variationName).");
+   }
+
+   CheckVariationNames(colNames, variationTags, variationName, colRegister,
+                       ds ? ds->GetColumnNames() : ColumnNames_t{});
+
+   const auto inputColNames = GetValidatedColumnNames(lm, columns.size(), columns, colRegister, ds);
+   const auto colTypes = GetValidatedArgTypes(inputColNames, colRegister, nullptr, ds, "Vary", /*vector2RVec=*/true);
+
+   RFuncCallInfo info;
+   if (TryResolveFuncCall(std::string(funcName), colTypes, info) && IsRVecTypeName(info.fRetTypeName)) {
+      std::string fnPtrType;
+      const auto lambda = FuncWrapperLambda(info, colTypes, fnPtrType);
+      const auto isSingleColumnStr = isSingleColumn ? "true" : "false";
+
+      // As in BookDefineFunc, the body only depends on the function signature: the address and the
+      // varied column names/tags travel in helperArg, so one jitted registrator is shared by all
+      // functions with the same signature.
+      std::string varyInvocation =
+         "(const std::vector<std::string> &inputColNames, ROOT::Internal::RDF::RColumnRegister &colRegister, "
+         "ROOT::Detail::RDF::RLoopManager &lm, void *jittedVariation, std::shared_ptr<void> *helperArg) {\n"
+         "   auto *args = reinterpret_cast<ROOT::Internal::RDF::RVariationFuncArgs *>((*helperArg).get());\n"
+         "   auto fn = reinterpret_cast<" + fnPtrType + ">(args->fFunction);\n"
+         "   ROOT::Internal::RDF::JitVariationHelper<" + isSingleColumnStr + ">(\n"
+         "      " + lambda + ",\n"
+         "      inputColNames, colRegister, lm, "
+         "reinterpret_cast<ROOT::Internal::RDF::RJittedVariation *>(jittedVariation),\n"
+         "      args->fVariedColumns, args->fVariationTags);\n}\n";
+
+      auto jittedVariation = std::make_shared<RJittedVariation>(
+         colNames, variationName, variationTags, info.fRetTypeName, colRegister, lm, inputColNames);
+      auto args = std::make_shared<RVariationFuncArgs>();
+      args->fFunction = info.fAddress;
+      args->fVariedColumns = colNames;
+      args->fVariationTags = variationTags;
+      lm.RegisterJitHelperCall(varyInvocation, std::make_unique<RColumnRegister>(colRegister), inputColNames,
+                               jittedVariation, args);
+      RColumnRegister newCols(colRegister);
+      newCols.AddVariation(std::move(jittedVariation));
+      return newCols;
+   }
+
+   // Fallback: book the equivalent string expression on the regular jitted path
+   // (the expression is not brace-enclosed, so varyColType is unused by the wrapper generation).
+   const auto varyColType = GetColumnTypeForBooking(colRegister, ds, colNames[0]);
+   auto jittedVariation =
+      BookVariationJit(colNames, variationName, variationTags, MakeFuncCallExpression(funcName, inputColNames), lm, ds,
+                       colRegister, isSingleColumn, varyColType);
+   RColumnRegister newCols(colRegister);
+   newCols.AddVariation(std::move(jittedVariation));
+   return newCols;
 }
 
 // Jit and call something equivalent to "this->BuildAndBook<ColTypes...>(params...)"
@@ -1691,6 +1851,54 @@ BookFilterString(std::string_view expression, std::string_view name,
          return typedFilter;
    }
    return BookFilterJit(prevNode, name, expression, colRegister, nullptr, ds);
+}
+
+/// Book a Filter whose selection is a call to the named C++ function with the given columns as
+/// arguments, i.e. the equivalent of BookFilterString on the expression `funcName(col0, col1, ...)`.
+/// If the function can be resolved from interpreter metadata without code generation, the filter is
+/// booked with a jitted registrator that is shared by all functions with the same signature (the
+/// function address travels as runtime data) and no wrapper function is jitted.
+/// Otherwise this falls back to BookFilterJit on the equivalent string expression.
+std::shared_ptr<RDFDetail::RJittedFilter>
+BookFilterFuncString(std::string_view funcName, const ColumnNames_t &columns, std::string_view name,
+                     std::shared_ptr<RDFDetail::RNodeBase> prevNode, const RColumnRegister &colRegister,
+                     RLoopManager &lm, RDataSource *ds)
+{
+   if (!IsCppFunctionName(funcName)) {
+      throw std::runtime_error("RDataFrame::Filter: \"" + std::string(funcName) +
+                               "\" is not a valid C++ function name. This overload takes the name of a function that "
+                               "is called with the given columns as arguments; to filter with a C++ expression, use "
+                               "Filter(expression, name).");
+   }
+
+   const auto colNames = GetValidatedColumnNames(lm, columns.size(), columns, colRegister, ds);
+   const auto colTypes = GetValidatedArgTypes(colNames, colRegister, nullptr, ds, "Filter", /*vector2RVec=*/true);
+
+   RFuncCallInfo info;
+   if (TryResolveFuncCall(std::string(funcName), colTypes, info) && IsBoolTypeName(info.fRetTypeName)) {
+      std::string fnPtrType;
+      const auto lambda = FuncWrapperLambda(info, colTypes, fnPtrType);
+
+      // As in BookDefineFunc, the body only depends on the function signature (the address travels
+      // in helperArg), so one jitted registrator is shared by all functions with the same signature.
+      std::string filterInvocation =
+         "(const std::vector<std::string> &colNames, ROOT::Internal::RDF::RColumnRegister &colRegister, "
+         "ROOT::Detail::RDF::RLoopManager &lm, void *jittedFilter, std::shared_ptr<void> *helperArg) {\n"
+         "   auto fn = reinterpret_cast<" + fnPtrType + ">((*helperArg).get());\n"
+         "   ROOT::Internal::RDF::JitFilterHelper(\n"
+         "      " + lambda + ",\n"
+         "      colNames, colRegister, lm, reinterpret_cast<ROOT::Detail::RDF::RJittedFilter *>(jittedFilter));\n}\n";
+
+      const auto variationDeps = Union(colRegister.GetVariationDeps(colNames), prevNode->GetVariations());
+      auto jittedFilter = std::make_shared<RDFDetail::RJittedFilter>(&lm, name, variationDeps, prevNode);
+      lm.RegisterJitHelperCall(filterInvocation, std::make_unique<RColumnRegister>(colRegister), colNames, jittedFilter,
+                               std::shared_ptr<void>(info.fAddress, [](void *) {}));
+      return jittedFilter;
+   }
+
+   // Fallback: book the equivalent string expression on the regular jitted path, e.g. Filter("func(a, b)", name)
+   // for Filter("func", {"a", "b"}, name): identical semantics and error messages.
+   return BookFilterJit(prevNode, name, MakeFuncCallExpression(funcName, colNames), colRegister, nullptr, ds);
 }
 
 void CheckForDuplicateSnapshotColumns(const ColumnNames_t &cols)

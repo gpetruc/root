@@ -351,6 +351,30 @@ public:
       return RInterface<RDFDetail::RJittedFilter>(std::move(filter), *fLoopManager, fColRegister);
    }
 
+   // clang-format off
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Append a filter to the call graph, with the selection given as a call to a C++ function.
+   /// \param[in] funcName The name of a C++ function returning `bool` that decides whether the entry passes.
+   /// \param[in] columns Names of the columns/branches passed as arguments to the function, in order.
+   /// \param[in] name Optional name of this filter. See `Report`.
+   /// \return the filter node of the computation graph.
+   ///
+   /// This is the function-name counterpart of Filter(expression, name): `Filter("f", {"a", "b"}, "name")` is
+   /// equivalent to `Filter("f(a, b)", "name")`. When the function name is given directly, RDataFrame can book
+   /// the filter without just-in-time compiling a wrapper expression (see the funcName overload of Define() for
+   /// the details); when the fast path is not applicable, the call transparently falls back to jitting the
+   /// expression `funcName(columns...)`.
+   ///
+   /// \note The function must be thread safe when called from multiple threads.
+   // clang-format on
+   RInterface<RDFDetail::RJittedFilter> Filter(std::string_view funcName, const ColumnNames_t &columns,
+                                               std::string_view name = "")
+   {
+      auto filter = RDFInternal::BookFilterFuncString(funcName, columns, name, RDFInternal::UpcastNode(fProxiedPtr),
+                                                      fColRegister, *fLoopManager, GetDataSource());
+      return RInterface<RDFDetail::RJittedFilter>(std::move(filter), *fLoopManager, fColRegister);
+   }
+
    ////////////////////////////////////////////////////////////////////////////
    /// \brief Discard entries with missing values
    /// \param[in] column Column name whose entries with missing values should be discarded
@@ -703,6 +727,29 @@ public:
       return RInterface<Proxied>(fProxiedPtr, *fLoopManager, std::move(newCols));
    }
 
+   // clang-format off
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Overwrite the value and/or type of an existing column with the values returned by a C++ function.
+   /// \param[in] name The name of the column to redefine.
+   /// \param[in] funcName The name of a C++ function that produces the new value.
+   /// \param[in] columns Names of the columns/branches passed as arguments to the function, in order.
+   /// \return the first node of the computation graph for which the quantity is redefined.
+   ///
+   /// This is the function-name counterpart of Redefine(name, expression): `Redefine("z", "f", {"z", "a"})` is
+   /// equivalent to `Redefine("z", "f(z, a)")`, with the old value of the column usable as one of the arguments.
+   /// See the funcName overload of Define() for the details of the function-name resolution and of the fallback
+   /// to jitting the equivalent expression `funcName(columns...)`.
+   ///
+   /// An exception is thrown in case the column to redefine does not already exist.
+   /// \note The function must be thread safe when called from multiple threads.
+   // clang-format on
+   RInterface<Proxied> Redefine(std::string_view name, std::string_view funcName, const ColumnNames_t &columns)
+   {
+      auto newCols =
+         RDFInternal::BookRedefineFuncString(name, funcName, columns, fColRegister, *fLoopManager, GetDataSource());
+      return RInterface<Proxied>(fProxiedPtr, *fLoopManager, std::move(newCols));
+   }
+
    ////////////////////////////////////////////////////////////////////////////
    /// \brief In case the value in the given column is missing, provide a default value
    /// \tparam T The type of the column
@@ -926,7 +973,7 @@ public:
    ///
    /// See other overloads for examples when variations are added for multiple existing columns,
    /// or when the tags are auto-generated instead of being directly defined.
-   template <typename F>
+   template <typename F, std::enable_if_t<!std::is_convertible<F, std::string>::value, int> = 0>
    RInterface<Proxied> Vary(std::string_view colName, F &&expression, const ColumnNames_t &inputColumns,
                             const std::vector<std::string> &variationTags, std::string_view variationName = "")
    {
@@ -965,7 +1012,7 @@ public:
    /// ~~~
    ///
    /// \note See also This Vary() overload for more information.
-   template <typename F>
+   template <typename F, std::enable_if_t<!std::is_convertible<F, std::string>::value, int> = 0>
    RInterface<Proxied> Vary(std::string_view colName, F &&expression, const ColumnNames_t &inputColumns,
                             std::size_t nVariations, std::string_view variationName = "")
    {
@@ -1013,7 +1060,7 @@ public:
    ///
    /// \note See also This Vary() overload for more information.
 
-   template <typename F>
+   template <typename F, std::enable_if_t<!std::is_convertible<F, std::string>::value, int> = 0>
    RInterface<Proxied> Vary(const std::vector<std::string> &colNames, F &&expression, const ColumnNames_t &inputColumns,
                             const std::vector<std::string> &variationTags, std::string_view variationName)
    {
@@ -1034,7 +1081,7 @@ public:
    /// is avoided.
    ///
    /// \note See also This Vary() overload for more information.
-   template <typename F>
+   template <typename F, std::enable_if_t<!std::is_convertible<F, std::string>::value, int> = 0>
    RInterface<Proxied>
    Vary(std::initializer_list<std::string> colNames, F &&expression, const ColumnNames_t &inputColumns,
         const std::vector<std::string> &variationTags, std::string_view variationName)
@@ -1074,7 +1121,7 @@ public:
    /// ~~~
    ///
    /// \note See also This Vary() overload for more information.
-   template <typename F>
+   template <typename F, std::enable_if_t<!std::is_convertible<F, std::string>::value, int> = 0>
    RInterface<Proxied> Vary(const std::vector<std::string> &colNames, F &&expression, const ColumnNames_t &inputColumns,
                             std::size_t nVariations, std::string_view variationName)
    {
@@ -1104,7 +1151,7 @@ public:
    /// is avoided.
    ///
    /// \note See also This Vary() overload for more information.
-   template <typename F>
+   template <typename F, std::enable_if_t<!std::is_convertible<F, std::string>::value, int> = 0>
    RInterface<Proxied> Vary(std::initializer_list<std::string> colNames, F &&expression,
                             const ColumnNames_t &inputColumns, std::size_t nVariations, std::string_view variationName)
    {
@@ -1336,6 +1383,98 @@ public:
                             const std::vector<std::string> &variationTags, std::string_view variationName)
    {
       return JittedVaryImpl(colNames, expression, variationTags, variationName, /*isSingleColumn=*/false);
+   }
+
+   // clang-format off
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Register systematic variations for a single existing column, with the varied values
+   ///        produced by a call to a C++ function.
+   /// \param[in] colName name of the column for which varied values are provided.
+   /// \param[in] funcName The name of a C++ function that returns the varied values as a RVec.
+   /// \param[in] columns Names of the columns/branches passed as arguments to the function, in order.
+   /// \param[in] variationTags the labels associated to the varied values returned by the function.
+   /// \param[in] variationName a generic name for this set of varied values, e.g. `"ptsyst"`.
+   ///            colName is used if none is provided.
+   ///
+   /// This is the function-name counterpart of Vary(colName, expression, variationTags, variationName):
+   /// `Vary("pt", "f", {"pt", "eta"}, {"down", "up"}, "syst")` is equivalent to
+   /// `Vary("pt", "f(pt, eta)", {"down", "up"}, "syst")`. When the function name is given directly,
+   /// RDataFrame can book the variation without just-in-time compiling a wrapper expression (see the
+   /// funcName overload of Define() for the details); when the fast path is not applicable, the call
+   /// transparently falls back to jitting the expression `funcName(columns...)`.
+   ///
+   /// \note The function must be thread safe when called from multiple threads.
+   // clang-format on
+   RInterface<Proxied> Vary(std::string_view colName, std::string_view funcName, const ColumnNames_t &columns,
+                            const std::vector<std::string> &variationTags, std::string_view variationName = "")
+   {
+      std::vector<std::string> colNames{{std::string(colName)}};
+      const std::string theVariationName{variationName.empty() ? colName : variationName};
+      auto newColRegister = RDFInternal::BookVariationFuncString(colNames, funcName, columns, variationTags,
+                                                                 theVariationName, fColRegister, *fLoopManager,
+                                                                 GetDataSource(), /*isSingleColumn=*/true);
+      return RInterface<Proxied>(fProxiedPtr, *fLoopManager, std::move(newColRegister));
+   }
+
+   /// \brief Register systematic variations for a single existing column using auto-generated variation tags,
+   ///        with the varied values produced by a call to a C++ function.
+   /// \param[in] nVariations number of variations returned by the function. The corresponding tags will be
+   ///            `"0"`, `"1"`, etc.
+   ///
+   /// See the previous overload for more information.
+   RInterface<Proxied> Vary(std::string_view colName, std::string_view funcName, const ColumnNames_t &columns,
+                            std::size_t nVariations, std::string_view variationName = "")
+   {
+      R__ASSERT(nVariations > 0 && "Must have at least one variation.");
+
+      std::vector<std::string> variationTags;
+      variationTags.reserve(nVariations);
+      for (std::size_t i = 0u; i < nVariations; ++i)
+         variationTags.emplace_back(std::to_string(i));
+
+      return Vary(colName, funcName, columns, variationTags, variationName);
+   }
+
+   // clang-format off
+   ////////////////////////////////////////////////////////////////////////////
+   /// \brief Register systematic variations for multiple existing columns varied in lockstep, with the
+   ///        varied values produced by a call to a C++ function.
+   /// \param[in] colNames set of names of the columns for which varied values are provided.
+   /// \param[in] funcName The name of a C++ function that returns the varied values as a RVec of RVecs.
+   /// \param[in] columns Names of the columns/branches passed as arguments to the function, in order.
+   /// \param[in] variationTags the labels associated to the varied values returned by the function.
+   /// \param[in] variationName a generic name for this set of varied values, e.g. `"ptsyst"`.
+   ///
+   /// The function must return a RVec of RVecs, one per varied column. See the single-column overload of this
+   /// operation for more information.
+   // clang-format on
+   RInterface<Proxied> Vary(const std::vector<std::string> &colNames, std::string_view funcName,
+                            const ColumnNames_t &columns, const std::vector<std::string> &variationTags,
+                            std::string_view variationName)
+   {
+      auto newColRegister = RDFInternal::BookVariationFuncString(colNames, funcName, columns, variationTags,
+                                                                 variationName, fColRegister, *fLoopManager,
+                                                                 GetDataSource(), /*isSingleColumn=*/false);
+      return RInterface<Proxied>(fProxiedPtr, *fLoopManager, std::move(newColRegister));
+   }
+
+   /// \brief Register systematic variations for multiple existing columns varied in lockstep using
+   ///        auto-generated variation tags, with the varied values produced by a call to a C++ function.
+   /// \param[in] nVariations number of variations returned by the function. The corresponding tags will be
+   ///            `"0"`, `"1"`, etc.
+   ///
+   /// See the previous overload for more information.
+   RInterface<Proxied> Vary(const std::vector<std::string> &colNames, std::string_view funcName,
+                            const ColumnNames_t &columns, std::size_t nVariations, std::string_view variationName)
+   {
+      R__ASSERT(nVariations > 0 && "Must have at least one variation.");
+
+      std::vector<std::string> variationTags;
+      variationTags.reserve(nVariations);
+      for (std::size_t i = 0u; i < nVariations; ++i)
+         variationTags.emplace_back(std::to_string(i));
+
+      return Vary(colNames, funcName, columns, variationTags, variationName);
    }
 
    ////////////////////////////////////////////////////////////////////////////
@@ -4369,23 +4508,8 @@ private:
                                       const std::vector<std::string> &variationTags, std::string_view variationName,
                                       bool isSingleColumn)
    {
-      R__ASSERT(!variationTags.empty() && "Must have at least one variation.");
-      R__ASSERT(!colNames.empty() && "Must have at least one varied column.");
-      R__ASSERT(!variationName.empty() && "Must provide a variation name.");
-
-      for (auto &colName : colNames) {
-         RDFInternal::CheckValidCppVarName(colName, "Vary");
-         RDFInternal::CheckForDefinition("Vary", colName, fColRegister,
-                                         GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
-      }
-      RDFInternal::CheckValidCppVarName(variationName, "Vary");
-
-      // when varying multiple columns, they must be different columns
-      if (colNames.size() > 1) {
-         std::set<std::string> uniqueCols(colNames.begin(), colNames.end());
-         if (uniqueCols.size() != colNames.size())
-            throw std::logic_error("A column name was passed to the same Vary invocation multiple times.");
-      }
+      RDFInternal::CheckVariationNames(colNames, variationTags, variationName, fColRegister,
+                                       GetDataSource() ? GetDataSource()->GetColumnNames() : ColumnNames_t{});
 
       // Cannot vary different input column types, assume the first
       auto varyColType = GetColumnType(colNames[0]);

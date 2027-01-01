@@ -493,6 +493,8 @@ RColumnRegister BookRedefineString(std::string_view name, std::string_view expre
 RColumnRegister BookDefineFuncString(std::string_view name, std::string_view funcName,
                                      const ColumnNames_t &columns, RColumnRegister &colRegister, RLoopManager &lm,
                                      RDataSource *ds);
+RColumnRegister BookRedefineFuncString(std::string_view name, std::string_view funcName, const ColumnNames_t &columns,
+                                       RColumnRegister &colRegister, RLoopManager &lm, RDataSource *ds);
 
 /// Book a Define whose expression is a call to the named C++ function with the given columns as
 /// arguments. Avoids jitting a wrapper expression when the function can be resolved from
@@ -510,6 +512,29 @@ BookVariationJit(const std::vector<std::string> &colNames, std::string_view vari
                  const std::vector<std::string> &variationTags, std::string_view expression, RLoopManager &lm,
                  RDataSource *ds, const RColumnRegister &colRegister, bool isSingleColumn,
                  const std::string &varyColType);
+
+/// Check the column names, variation tags and variation name of a Vary invocation and throw in case of
+/// errors. Shared by the jitted and by the function-call Vary paths.
+void CheckVariationNames(const std::vector<std::string> &colNames, const std::vector<std::string> &variationTags,
+                         std::string_view variationName, const RColumnRegister &colRegister,
+                         const ColumnNames_t &dataSourceColumns);
+
+/// Runtime arguments for the jitted registrator booked by BookVariationFuncString: the address of the
+/// compiled function that produces the varied values, and the varied column names + variation tags.
+struct RVariationFuncArgs {
+   void *fFunction = nullptr;
+   std::vector<std::string> fVariedColumns;
+   std::vector<std::string> fVariationTags;
+};
+
+/// Book a Vary whose expression is a call to the named C++ function with the given columns as arguments.
+/// Avoids jitting a wrapper expression when the function can be resolved from interpreter metadata
+/// (as BookDefineFuncString does for Define); falls back to BookVariationJit on the equivalent
+/// `funcName(columns...)` expression otherwise.
+RColumnRegister BookVariationFuncString(const std::vector<std::string> &colNames, std::string_view funcName,
+                                        const ColumnNames_t &columns, const std::vector<std::string> &variationTags,
+                                        std::string_view variationName, RColumnRegister &colRegister, RLoopManager &lm,
+                                        RDataSource *ds, bool isSingleColumn);
 
 std::string JitBuildAction(const ColumnNames_t &bl, const std::type_info &art, const std::type_info &at, TTree *tree,
                            const unsigned int nSlots, const RColumnRegister &colRegister, RDataSource *ds,
@@ -594,6 +619,14 @@ std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
 BookFilterString(std::string_view expression, std::string_view name,
                  std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, const RColumnRegister &colRegister,
                  RLoopManager &lm, RDataSource *ds);
+
+/// Book Filter(funcName, columns, name) including the non-jitted function-call fast path (as
+/// BookDefineFuncString does for Define); falls back to BookFilterJit on the equivalent
+/// `funcName(columns...)` expression otherwise.
+std::shared_ptr<ROOT::Detail::RDF::RJittedFilter>
+BookFilterFuncString(std::string_view funcName, const ColumnNames_t &columns, std::string_view name,
+                     std::shared_ptr<ROOT::Detail::RDF::RNodeBase> prevNode, const RColumnRegister &colRegister,
+                     RLoopManager &lm, RDataSource *ds);
 
 #ifdef R__HAS_ROOT7
 /// Book a 1D inferred-type RHist action without jitting when the column types are known, implemented
